@@ -473,6 +473,11 @@ fn main() -> ExitCode {
 /// a missing EXPLICIT file is an operator typo worth shouting about.
 fn load_file_config(opts: &Opts) -> Result<config::FileConfig, Vec<String>> {
     use std::io::Read as _;
+    // --no-config skips the default file entirely: not read, not parsed (so even a line this
+    // build does not know cannot fail a flags-only run). --config with it is refused earlier.
+    if opts.no_config {
+        return Ok(config::FileConfig::default());
+    }
     let path = match &opts.config {
         Some(p) => p.clone(),
         None => match config::default_path() {

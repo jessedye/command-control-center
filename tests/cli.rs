@@ -149,3 +149,30 @@ fn llm_router_flag_validates_and_opens_its_tab() {
     assert!(text.contains("[ 3 LLM:spark ]"), "the router tab is focused: {text}");
     assert!(text.contains("llm router: telemetry:"), "the failure is shown, not a blank tab: {text}");
 }
+
+#[test]
+fn no_config_ignores_the_default_config_file() {
+    // --no-config must skip the default file entirely: its stations, its settings, and any line
+    // this build cannot parse (a newer directive must not lock an older binary out of a flag run).
+    let dir = std::env::temp_dir().join(format!("ccc-noconf-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("ccc")).expect("tmpdir");
+    let conf = dir.join("ccc").join("ccc.conf");
+    let run = |args: &[&str]| {
+        ccc().env("XDG_CONFIG_HOME", &dir).args(args).args(["--once", "--width", "120", "--height", "30", "--no-color"]).output().expect("run")
+    };
+
+    std::fs::write(&conf, "local cfgbox\n").expect("write config");
+    let read = run(&[]);
+    assert!(read.status.success(), "stderr: {}", String::from_utf8_lossy(&read.stderr));
+    assert!(String::from_utf8_lossy(&read.stdout).contains("cfgbox"), "control: the default file is read without the flag");
+    let skipped = run(&["--no-config"]);
+    assert!(skipped.status.success(), "stderr: {}", String::from_utf8_lossy(&skipped.stderr));
+    assert!(!String::from_utf8_lossy(&skipped.stdout).contains("cfgbox"), "--no-config still read the default file");
+
+    std::fs::write(&conf, "local cfgbox\nfuture-directive 1\n").expect("write config");
+    assert_eq!(run(&[]).status.code(), Some(2), "control: an unknown directive in the default file is fatal");
+    let skipped = run(&["--no-config"]);
+    assert!(skipped.status.success(), "--no-config must not parse the file: {}", String::from_utf8_lossy(&skipped.stderr));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

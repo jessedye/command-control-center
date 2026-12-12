@@ -137,6 +137,7 @@ local  fedora                       # this machine, labeled
 ssh    rack4   -p 2222 admin@10.0.0.4
 ssh    keybox  -i ~/.ssh/edge_key root@edge.example.com
 k8s    default   homelab            # kube context "default", displayed K8S:homelab
+llm    spark   https://llm.example ~/.config/spark/api-key   # LLM router, tab LLM:spark (§10)
 
 # settings (CLI flags override these)
 interval 3
@@ -156,7 +157,7 @@ with Kubernetes, GPU boxes with unified-memory NVRAM, a Proxmox cluster seed —
 
 Rules that keep surprises out:
 
-- **CLI wins wholesale.** If any `-H`/`--k8s` appears on the command line, the file's station
+- **CLI wins wholesale.** If any `-H`/`-P`/`--k8s`/`--llm` appears on the command line, the file's station
   lines are ignored entirely — no half-merged fleets. Scalar settings merge value-by-value:
   CLI > config file > built-in defaults.
 - Launching with `--k8s` opens focused **on the fleet tab** — you asked for the cluster, you
@@ -174,7 +175,7 @@ Rules that keep surprises out:
 
 ```text
 $ ccc
-ccc: /home/you/.config/ccc/ccc.conf: config line 2: unknown directive 'hsot' (expected: local, ssh, k8s, proxmox, interval, top, warn, crit, sort, verbose, no-color, focus, pass, discover, throttle_wait, summary)
+ccc: /home/you/.config/ccc/ccc.conf: config line 2: unknown directive 'hsot' (expected: local, ssh, k8s, proxmox, llm, interval, top, warn, crit, sort, verbose, no-color, focus, pass, discover, throttle_wait, summary)
 ```
 
 ## 5. Kubernetes fleet tab
@@ -289,6 +290,7 @@ if your policy demands.)
 | `--config FILE` | load stations + settings from a specific profile file |
 | `--no-config` | ignore the default config file (station flags only) |
 | `--focus NAME\|N` | open on a tab by label, label prefix, or 1-based number |
+| `--llm '[LABEL=]URL [KEYFILE]'` | add an LLM router tab (repeatable; see §10) |
 
 ## 7. Troubleshooting
 
@@ -314,11 +316,32 @@ if your policy demands.)
 - Every field decoded from a remote frame is range-checked, finiteness-checked, and
   control-character sanitized before it reaches your terminal — a malicious remote cannot
   inject escape sequences into the dashboard.
-- `ccc` sends NO data anywhere except the ssh destinations you name. There is no telemetry.
+- `ccc` sends NO data anywhere except the ssh destinations and LLM router URLs you name.
+  There is no telemetry.
+- Inference servers that protect `/metrics` with `--api-key-file` (Basalt) are scraped with
+  that key only when the server process and the key file belong to the user ccc runs as on that
+  box, AND the socket that accepted the scrape's connection belongs to that user too. Otherwise
+  another local user could start a look-alike naming one of your files, or take the port, and
+  receive its first line. The accepting socket is checked on the open connection, just before
+  the header is written: both ends of a local connection appear in the kernel's tables
+  (`/proc/net/tcp{,6}`), and the server's end carries its listener's owner. ccc waits up to
+  half a second for the server to accept and trusts only an accepted end: before the accept,
+  some kernels (5.15, 6.1) report the server's end as root's. A connection that
+  leaves the box or enters a container's network namespace, and a published port owned by a
+  proxy, get no key. The key file is read without blocking and only if it is a regular file; a
+  relative path is resolved from the server's own working directory. Redirects are refused,
+  and the key never enters the frame.
+- An LLM router key is read from its KEYFILE at each poll and handed to `curl` on stdin
+  (`--header @-`), never on a command line where `ps` would show it. curl starts with
+  `--disable`, so a `~/.curlrc` cannot add options such as a trace that would log the header.
+  Over plain `http://` a keyed request bypasses any proxy (`--noproxy '*'`), which would read
+  the header; over HTTPS a proxy only tunnels it.
+  Redirects are not followed, so the key cannot be forwarded to another host; URLs with
+  embedded credentials are refused, and error messages never echo them.
 
 ## 9. Dependencies: checking and installing
 
-`ccc` shells out to three tools, each required only by the feature you configure:
+`ccc` shells out to four tools, each required only by the feature you configure:
 
 - **ssh** — every remote station (`-H`) and every Proxmox seed (`-P`). The collector rides
   `ssh <host> sh -s`; nothing is installed on the far side. Package: `openssh-clients`
@@ -326,6 +349,8 @@ if your policy demands.)
 - **sshpass** — password-mode auth. When `--pass FILE` (or a config `pass` line) is present,
   ccc wraps ssh as `sshpass -f FILE ssh …`; without the binary every password station fails.
   Package: `sshpass` (EPEL on RHEL-family). Key-based stations never need it.
+- **curl** — LLM router tabs only (`llm` / `--llm`). Routers usually sit behind HTTPS, and
+  curl keeps TLS out of the ccc binary the way ssh keeps SSH out of it. Package: `curl`.
 - **kubectl** — the Kubernetes tab only. It talks to clusters through your kubeconfig, so
   existing contexts, namespaces, and auth plugins keep working. Not shipped by every distro:
   Fedora has `kubernetes-client`; Debian/Ubuntu users typically install from upstream
@@ -358,3 +383,33 @@ Local-only dashboards (`ccc` with no `-H`/`--k8s`/`-P` and no config stations) r
 external binaries at all, so the check is silent. Ceph health on PVE uses `ceph status
 --format json | python3` **on the hypervisor** over the existing SSH session — there is no
 client-side dependency for it.
+
+## 10. LLM router tab
+
+A router in front of several inference servers (a spark-shim style router)
+knows things no single box does: which box serves which model, which replicas are on standby,
+and how many conversations it has pinned to each box. One config line adds it as a tab:
+
+```ini
+llm  spark  https://llm.example  ~/.config/spark/api-key   # LABEL URL [KEYFILE]
+```
+
+or ad hoc: `ccc --llm 'spark=https://llm.example ~/.config/spark/api-key'`. KEYFILE's first
+line is the router's API key (mode 600); leave it out for a router without one.
+
+Each poll makes three read-only GETs: `/v1/spark/telemetry` (required: upstreams, health, nodes,
+sticky conversations, routing counters), `/metrics` (each engine's own counters, re-exported by
+the router with a `spark_upstream` label) and `/v1/spark/models` (which models are active). The
+tab lists one row per upstream:
+
+| Column | Meaning |
+| --- | --- |
+| `NODE` | the box, named after the ccc station whose SSH address matches the router's `node` (else the address) |
+| `MODEL` / `HARNESS` | the router's model id; the engine behind it (vLLM, Basalt, …), `—` for a replica with no engine metrics |
+| `STATE` | `serving`; `standby` (a stopped replica that never served, or whose model is inactive; dimmed); `DOWN` (served traffic, now failing health: an alert) |
+| `CONVS` | conversations the router has pinned to the upstream (sticky sessions) |
+| rates | as in AI SESSIONS, from the engine's counters; the router refreshes its copy every few seconds, so they move in those steps, and `MIN`/`MAX` stay on the station tabs |
+
+The Overview's AI INFERENCE table gains a CONVS column: the router's conversations shown on the
+station row of the box they are pinned to. Token rates are not added twice: the router's rows
+repeat the tokens the stations already count, so they stay on the router tab.

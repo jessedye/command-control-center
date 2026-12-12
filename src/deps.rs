@@ -31,6 +31,12 @@ pub fn required_bins(has_remote: bool, password_auth: bool, kubernetes: bool) ->
     v
 }
 
+/// curl carries the LLM router polls (`llm` / `--llm`): routers sit behind HTTPS, and curl keeps
+/// TLS out of this binary just as ssh keeps SSH out of it.
+pub fn router_dep() -> Dep {
+    Dep { bin: "curl", why: "LLM router tab (HTTPS polls of /v1/spark/telemetry and /metrics)" }
+}
+
 fn have_on_path(bin: &str) -> bool {
     // The binary name must be INSIDE the -c script: as a trailing argv (`sh -c 'command -v' X`)
     // X becomes $0 and `command -v` runs with no operands, which exits 0 for every name —
@@ -100,6 +106,12 @@ pub fn install_args(pm: Pm, bin: &str) -> Option<Vec<String>> {
         (Pm::Zypper, "sshpass") => &["zypper", "--non-interactive", "install", "sshpass"],
         (Pm::Apk, "sshpass") => &["apk", "add", "sshpass"],
         (Pm::Brew, "sshpass") => &["brew", "install", "esolitos/ipa/sshpass"],
+        (Pm::Dnf, "curl") => &["dnf", "install", "-y", "curl"],
+        (Pm::Apt, "curl") => &["apt-get", "install", "-y", "curl"],
+        (Pm::Pacman, "curl") => &["pacman", "-S", "--noconfirm", "curl"],
+        (Pm::Zypper, "curl") => &["zypper", "--non-interactive", "install", "curl"],
+        (Pm::Apk, "curl") => &["apk", "add", "curl"],
+        (Pm::Brew, "curl") => &["brew", "install", "curl"],
         // kubectl ships outside distro repos everywhere except dnf's kubernetes-client,
         // and its package name varies too — hand it to the operator instead of guessing.
         _ => return None,

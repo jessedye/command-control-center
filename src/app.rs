@@ -5,9 +5,10 @@
 use crate::collect::{self, epoch_now, LocalCollector, RemoteCollector, Source};
 use crate::format;
 use crate::kube::{self, KubeCollector};
+use crate::llm::{self, LlmCollector, LlmSpec};
 use crate::pve::{PveCollector, PveSpec};
 use crate::render::{self, UiStation, View};
-use crate::snapshot::{KubeNode, KubePod, KubePvc, PveCluster, Station};
+use crate::snapshot::{KubeNode, KubePod, KubePvc, LlmRouter, PveCluster, Station};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::Paragraph;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +54,8 @@ pub struct Config {
     /// each yields nodes + guests + storage + ceph health. Password-auth specs carry
     /// their `pass_file` inside PveSpec/RemoteSpec — there is no fleet-wide password knob.
     pub pves: Vec<PveSpec>,
+    /// LLM routers (`llm` / `--llm`), one tab each after the Proxmox tabs.
+    pub llms: Vec<LlmSpec>,
     /// Tab index to open focused. Label resolution happens in main; 0 = local station
     /// (or the overview slot when summary mode inserts one).
     pub focus: usize,
@@ -84,6 +87,7 @@ enum Sample {
     Host(usize, Result<Station, String>),
     Fleet(usize, Result<kube::KubeFleet, String>),
     Pve(usize, Result<PveCluster, String>),
+    Llm(usize, Result<LlmRouter, String>),
 }
 
 struct Slot {
@@ -95,6 +99,8 @@ struct Slot {
     pvcs: Vec<KubePvc>,
     /// Proxmox cluster view for PVE slots (nodes + guests + storage + ceph health).
     pve: Option<PveCluster>,
+    /// LLM router view for LLM slots (upstreams with their token rates).
+    llm: Option<LlmRouter>,
     /// Why `kubectl top` produced no metrics (review fix #23) — surfaced on the fleet panel.
     note: Option<String>,
     err: Option<String>,
@@ -114,6 +120,7 @@ impl Slot {
             pods: Vec::new(),
             pvcs: Vec::new(),
             pve: None,
+            llm: None,
             note: None,
             err: None,
             hist_cpu: Vec::new(),
@@ -147,6 +154,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
     }
     for pv in &cfg.pves {
         slots.push(Slot::new(pve_tab_name(&pv.label)));
+    }
+    for router in &cfg.llms {
+        slots.push(Slot::new(llm::tab_name(&router.label)));
     }
     // Overview tab (owner directive 2026-10-11): a slot at position 1 that owns the
     // fleet summary, so station tabs show only their own detail panels. It collects
@@ -223,6 +233,7 @@ enum SlotSource {
     Remote(RemoteSpec),
     Kube,
     Pve(PveSpec),
+    Llm(LlmSpec),
 }
 
 fn slot_sources(cfg: &Config, count: usize) -> Vec<SlotSource> {
@@ -233,11 +244,16 @@ fn slot_sources(cfg: &Config, count: usize) -> Vec<SlotSource> {
         } else if idx - 1 < cfg.remotes.len() {
             SlotSource::Remote(cfg.remotes[idx - 1].clone())
         } else {
-            let i = idx - 1 - cfg.remotes.len();
-            if cfg.kube.is_some() && i == 0 {
+            let fleet = idx - 1 - cfg.remotes.len();
+            if cfg.kube.is_some() && fleet == 0 {
                 SlotSource::Kube
             } else {
-                SlotSource::Pve(cfg.pves[i - usize::from(cfg.kube.is_some())].clone())
+                let i = fleet - usize::from(cfg.kube.is_some());
+                if i < cfg.pves.len() {
+                    SlotSource::Pve(cfg.pves[i].clone())
+                } else {
+                    SlotSource::Llm(cfg.llms[i - cfg.pves.len()].clone())
+                }
             }
         });
     }
@@ -249,7 +265,7 @@ fn spawn_samplers(cfg: &Config, tx: SyncSender<Sample>, tick: Duration) -> Vec<t
     // Slot-0 overview tab (summary Overview mode) shifts every sampler's destination slot
     // right by one; stagger() keeps the raw index so first-contact spacing is unchanged.
     let off = usize::from(cfg.summary != crate::config::SummaryMode::Off);
-    for (raw_idx, src) in slot_sources(cfg, cfg.remotes.len() + 1 + usize::from(cfg.kube.is_some()) + cfg.pves.len())
+    for (raw_idx, src) in slot_sources(cfg, cfg.remotes.len() + 1 + usize::from(cfg.kube.is_some()) + cfg.pves.len() + cfg.llms.len())
         .into_iter()
         .enumerate()
     {
@@ -285,6 +301,21 @@ fn spawn_samplers(cfg: &Config, tx: SyncSender<Sample>, tick: Duration) -> Vec<t
                             Ok(cluster) => Sample::Pve(idx, Ok(cluster)),
                             Err(e) => Sample::Pve(idx, Err(e)),
                         };
+                        if tx_i.send(msg).is_err() {
+                            return;
+                        }
+                        sleep_until(at);
+                    }
+                }));
+            }
+            SlotSource::Llm(spec) => {
+                let mut collector = LlmCollector::new(spec);
+                handles.push(thread::spawn(move || {
+                    stagger(idx, &tick);
+                    loop {
+                        // Three HTTPS GETs through curl: the same floor as the other fleet sources.
+                        let at = Instant::now() + tick.max(Duration::from_millis(200));
+                        let msg = Sample::Llm(idx, collector.sample());
                         if tx_i.send(msg).is_err() {
                             return;
                         }
@@ -459,6 +490,15 @@ impl App {
             Sample::Pve(i, Err(e)) => self.slot_mut(i).map(|s| {
                 s.err = Some(format!("pvesh: {e}"));
             }),
+            // Same stale-keeping rule: a failed poll leaves the last router view on screen.
+            Sample::Llm(i, Ok(router)) => self.slot_mut(i).map(|s| {
+                s.ts = epoch_now();
+                s.llm = Some(router);
+                s.err = None;
+            }),
+            Sample::Llm(i, Err(e)) => self.slot_mut(i).map(|s| {
+                s.err = Some(format!("llm router: {e}"));
+            }),
         };
         let _ = slot;
     }
@@ -480,6 +520,7 @@ impl App {
                 kube_pvcs: &s.pvcs,
                 kube_note: s.note.clone(),
                 pve: s.pve.as_ref(),
+                llm: s.llm.as_ref(),
                 hist_cpu: s.hist_cpu.clone(),
                 hist_mem: s.hist_mem.clone(),
                 sample_ts: s.ts,
@@ -557,6 +598,9 @@ pub fn snapshot_text(cfg: &Config, width: u16, height: u16) -> String {
     for pv in &cfg.pves {
         slots.push(Slot::new(pve_tab_name(&pv.label)));
     }
+    for router in &cfg.llms {
+        slots.push(Slot::new(llm::tab_name(&router.label)));
+    }
 
     // Each sample takes ~1s by design (the collector's sampling window); sequential is fine.
     for (idx, src) in sources.into_iter().enumerate() {
@@ -570,7 +614,7 @@ pub fn snapshot_text(cfg: &Config, width: u16, height: u16) -> String {
         }
     }
     if cfg.kube.is_some() {
-        let ki = slots.len() - 1 - cfg.pves.len();
+        let ki = slots.len() - 1 - cfg.pves.len() - cfg.llms.len();
         let collector = KubeCollector { context: cfg.kube.clone().filter(|c| !c.is_empty()) };
         match collector.sample() {
             Ok(fleet) => {
@@ -584,7 +628,7 @@ pub fn snapshot_text(cfg: &Config, width: u16, height: u16) -> String {
         }
     }
     for (k, spec) in cfg.pves.iter().enumerate() {
-        let si = slots.len() - cfg.pves.len() + k;
+        let si = slots.len() - cfg.llms.len() - cfg.pves.len() + k;
         let collector = PveCollector::new(spec.clone());
         match collector.sample() {
             Ok(cluster) => {
@@ -592,6 +636,18 @@ pub fn snapshot_text(cfg: &Config, width: u16, height: u16) -> String {
                 slots[si].pve = Some(cluster);
             }
             Err(e) => slots[si].err = Some(format!("pvesh: {e}")),
+        }
+    }
+    // One poll gives the router view; its rate columns need a second one, so --once shows `—`
+    // there, exactly as it does for a station's listeners.
+    for (k, spec) in cfg.llms.iter().enumerate() {
+        let si = slots.len() - cfg.llms.len() + k;
+        match LlmCollector::new(spec.clone()).sample() {
+            Ok(router) => {
+                slots[si].ts = epoch_now();
+                slots[si].llm = Some(router);
+            }
+            Err(e) => slots[si].err = Some(format!("llm router: {e}")),
         }
     }
 
@@ -611,6 +667,7 @@ pub fn snapshot_text(cfg: &Config, width: u16, height: u16) -> String {
             kube_pvcs: &s.pvcs,
             kube_note: s.note.clone(),
             pve: s.pve.as_ref(),
+            llm: s.llm.as_ref(),
             hist_cpu: Vec::new(),
             hist_mem: Vec::new(),
             sample_ts: s.ts,

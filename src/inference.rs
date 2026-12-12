@@ -1,10 +1,10 @@
 //! Discovery and listener-wide token rates for local AI inference servers.
 
 use crate::snapshot::InferenceSession;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -14,17 +14,33 @@ pub struct Process {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Counter {
     pub harness: String,
     pub endpoint: String,
     pub connect_host: String,
     pub pid: u32,
+    /// Served model name(s): the metrics' `model_name` label, else the command line's.
+    pub model: Option<String>,
+    /// `--api-key-file` of a server whose /metrics needs its key (Basalt). Local scrapes only: the
+    /// key is read at scrape time, sent to that listener alone, and never kept or framed.
+    pub api_key_file: Option<String>,
     pub active: Option<f64>,
     pub queued: Option<f64>,
     pub prompt_total: Option<f64>,
     pub generated_total: Option<f64>,
+    /// The server's own live output tok/s gauge, when it exports one.
     pub native_tps: Option<f64>,
+}
+
+/// Harnesses whose token counters move only when a request finishes: Basalt writes its totals at
+/// request end, so a 5 s window over them reads zero during generation and spikes afterwards. OUT 5S
+/// takes their live decode gauge (summed over parallel requests) instead. They export no live input
+/// rate (Basalt's prefill gauge is the last request's prefill speed, held while any request runs),
+/// so IN 5S stays empty. The 1/5/15-minute and since-start figures still come from the counters,
+/// which are right over those spans.
+fn counters_settle_at_request_end(harness: &str) -> bool {
+    harness == "Basalt"
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,13 +49,17 @@ struct Harness {
     default_port: u16,
 }
 
-#[derive(Default)]
-struct Metrics {
-    active: Option<f64>,
-    queued: Option<f64>,
-    prompt_total: Option<f64>,
-    generated_total: Option<f64>,
-    native_tps: Option<f64>,
+#[derive(Default, Debug, Clone)]
+pub(crate) struct Metrics {
+    pub active: Option<f64>,
+    pub queued: Option<f64>,
+    pub prompt_total: Option<f64>,
+    pub generated_total: Option<f64>,
+    pub native_tps: Option<f64>,
+    /// Distinct `model_name` labels on the token and request metrics, in first-seen order.
+    pub models: Vec<String>,
+    /// Harness whose metric names were seen (`vllm:*` is vLLM, `basalt_*` is Basalt, …).
+    pub family: Option<&'static str>,
 }
 
 const RATE_WINDOW_SECS: f64 = 5.0;
@@ -235,13 +255,19 @@ impl Baseline {
                 let missed = self.missed_dt.get(&key).copied().unwrap_or(0.0) + dt_secs;
                 let whole_scrape_missed = c.prompt_total.is_none() && c.generated_total.is_none();
                 let reset = self.long.get(&key).is_some_and(|term| term.reset_by(c));
+                let settles = counters_settle_at_request_end(&c.harness);
                 let prompt = match c.prompt_total {
+                    _ if settles => None,
                     Some(_) if reset => None,
                     Some(_) => self.window_rate(&key, dt_secs, c.prompt_total, |p| p.prompt),
                     None if whole_scrape_missed && missed <= RATE_WINDOW_SECS => previous.0,
                     None => None,
                 };
                 let output = match c.generated_total {
+                    // Counters that move only at request end would read zero while decoding and
+                    // spike at the finish: a scrape of such a harness shows its live gauge, or
+                    // nothing. (A wholly missed scrape still holds the last rate, below.)
+                    _ if settles && !whole_scrape_missed => c.native_tps,
                     Some(_) if reset => c.native_tps,
                     Some(_) => self.window_rate(&key, dt_secs, c.generated_total, |p| p.generated).or(c.native_tps),
                     // Hold the last rate across a briefly failed scrape only; a listener that stops
@@ -263,6 +289,7 @@ impl Baseline {
                 InferenceSession {
                     harness: c.harness.clone(),
                     endpoint: c.endpoint.clone(),
+                    model: c.model.clone(),
                     pid: c.pid,
                     active: c.active,
                     queued: c.queued,
@@ -355,7 +382,7 @@ impl Baseline {
                 previous.1 = row.output_tps;
             }
         }
-        let live: Vec<String> = counters.iter().map(counter_key).collect();
+        let live: HashSet<String> = counters.iter().map(counter_key).collect();
         self.history.retain(|key, _| live.contains(key));
         self.missed_dt.retain(|key, _| live.contains(key));
         self.last_rates.retain(|key, _| live.contains(key));
@@ -399,15 +426,53 @@ pub fn discover(processes: &[Process]) -> Vec<Counter> {
             endpoint,
             connect_host: host.to_string(),
             pid: process.pid,
-            active: None,
-            queued: None,
-            prompt_total: None,
-            generated_total: None,
-            native_tps: None,
+            model: model_from_args(&process.args, harness.name),
+            api_key_file: option_value(&process.args, &["--api-key-file"])
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
+            ..Counter::default()
         });
     }
     found.sort_by(|a, b| a.endpoint.cmp(&b.endpoint).then(a.harness.cmp(&b.harness)));
     found
+}
+
+/// The model a server's command line names, for harnesses whose metrics carry no `model_name`
+/// label (llama.cpp) and as the fallback when a scrape fails. An explicit served name wins over a
+/// path; a path shortens to its file or folder name.
+fn model_from_args(args: &[String], harness: &str) -> Option<String> {
+    let after = |word: &str| {
+        let at = args.iter().position(|a| a.rsplit('/').next() == Some(word))?;
+        args.get(at + 1).filter(|next| !next.starts_with('-')).map(String::as_str)
+    };
+    let named = option_value(args, &["--served-model-name", "--alias", "--model-name"]);
+    let raw = named.or_else(|| match harness {
+        "vLLM" => after("serve").or_else(|| option_value(args, &["--model"])),
+        "llama.cpp" => option_value(args, &["-m", "--model", "-hf", "--hf-repo"]),
+        "SGLang" => option_value(args, &["--model-path", "--model"]),
+        "TGI" => option_value(args, &["--model-id"]),
+        "TensorRT-LLM" => after("trtllm-serve").or_else(|| option_value(args, &["--model"])),
+        "LMDeploy" => after("api_server"),
+        // python's own `-m` names a module, so only the long flag is a model here
+        _ => option_value(args, &["--model"]),
+    })?;
+    tidy_model(raw)
+}
+
+/// A model name fit for a table cell: a filesystem path becomes its last component without a
+/// weights extension; a hub id like `Qwen/Qwen3-8B` stays whole.
+pub(crate) fn tidy_model(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let name = if raw.starts_with(['/', '.', '~']) {
+        let base = raw.trim_end_matches('/').rsplit('/').next().unwrap_or(raw);
+        [".gguf", ".basalt", ".safetensors", ".bin"]
+            .iter()
+            .find_map(|ext| base.strip_suffix(ext))
+            .unwrap_or(base)
+    } else {
+        raw
+    };
+    (!name.is_empty() && !name.chars().any(char::is_control)).then(|| name.chars().take(128).collect())
 }
 
 fn identify(args: &[String]) -> Option<Harness> {
@@ -438,6 +503,10 @@ fn identify(args: &[String]) -> Option<Harness> {
         && lower.windows(2).any(|w| w == ["serve", "api_server"])
     {
         Harness { name: "LMDeploy", default_port: 23333 }
+    } else if lower.iter().any(|a| a == "serve.server") && has("basalt") {
+        // Basalt's HTTP front end (`python -m serve.server --engine-bin …/basalt`). The engine it
+        // spawns (`basalt --serve`) listens on nothing, so it is deliberately not matched.
+        Harness { name: "Basalt", default_port: 8080 }
     } else {
         return None;
     };
@@ -519,13 +588,17 @@ pub fn sample(processes: &[Process]) -> Vec<Counter> {
             .into_iter()
             .map(|mut counter| {
                 scope.spawn(move || {
-                    if let Ok(body) = fetch_metrics(&counter.connect_host, &counter.endpoint) {
+                    let key = counter.api_key_file.as_deref().and_then(|path| owned_api_key(counter.pid, path));
+                    if let Ok(body) = fetch_metrics(&counter.connect_host, &counter.endpoint, key.as_deref()) {
                         let metrics = parse_metrics(&body);
                         counter.active = metrics.active;
                         counter.queued = metrics.queued;
                         counter.prompt_total = metrics.prompt_total;
                         counter.generated_total = metrics.generated_total;
                         counter.native_tps = metrics.native_tps;
+                        if !metrics.models.is_empty() {
+                            counter.model = Some(metrics.models.join(", "));
+                        }
                     }
                     counter
                 })
@@ -535,11 +608,116 @@ pub fn sample(processes: &[Process]) -> Vec<Counter> {
     })
 }
 
-fn fetch_metrics(host: &str, endpoint: &str) -> Result<String, String> {
+/// The key a server was started with (`--api-key-file`), read the way Basalt reads it: the file's
+/// first line, trimmed. Only when that server process and the file belong to the user running ccc
+/// (and, checked later on the connection itself, the listener that accepts the scrape): otherwise
+/// another local user could start a look-alike naming one of our files, or take the port, and
+/// receive its first line. A relative path is the server's own, from its working directory.
+fn owned_api_key(pid: u32, path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    if std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != uid {
+        return None;
+    }
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/proc/{pid}/cwd/{path}") };
+    read_key_file(&path, Some(uid))
+}
+
+/// First line of a key file opened without blocking (a FIFO swapped in must not stall a sampler),
+/// regular files only, owned by `owner` when given. The checks run on the open descriptor.
+pub(crate) fn read_key_file(path: &str, owner: Option<u32>) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || owner.is_some_and(|uid| meta.uid() != uid) {
+        return None;
+    }
+    let mut head = Vec::new();
+    file.take(8192).read_to_end(&mut head).ok()?;
+    api_key_line(&String::from_utf8(head).ok()?)
+}
+
+/// Whether the socket that accepted this connection belongs to `uid`. Both ends of a local
+/// connection appear in the kernel's tables, and the server's end (our peer address as its local
+/// one, our address as its remote one) carries the owner of the listener that accepted it. Checked
+/// on the open connection, just before a key is written: off the box, in another network namespace
+/// (a container's published port) or on a port someone else owns, the key is not sent.
+fn peer_is_ours(stream: &TcpStream, uid: u32, deadline: Instant) -> bool {
+    let (Ok(client), Ok(server)) = (stream.local_addr(), stream.peer_addr()) else { return false };
+    // Until the server accepts, its end has no socket inode, and some kernels (5.15, 6.1) report
+    // such an end as root's. Wait briefly for the accept, then trust only an accepted end.
+    let until = deadline.min(Instant::now() + Duration::from_millis(500));
+    loop {
+        let tables = ["/proc/net/tcp", "/proc/net/tcp6"].map(|p| std::fs::read_to_string(p).unwrap_or_default());
+        match peer_owner_in(&tables, client, server) {
+            Some(owner) => return owner == uid,
+            None if Instant::now() >= until => return false,
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Owner of the server's end of this connection, once accepted (a nonzero socket inode); None
+/// while it is unaccepted or absent from our tables.
+fn peer_owner_in(tables: &[String], client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    let server_end = Some((canonical_ip(server.ip()), server.port()));
+    let client_end = Some((canonical_ip(client.ip()), client.port()));
+    for row in tables.iter().flat_map(|t| t.lines().skip(1)) {
+        let f: Vec<&str> = row.split_whitespace().collect();
+        if f.len() >= 10 && tcp_endpoint(f[1]) == server_end && tcp_endpoint(f[2]) == client_end {
+            return if f[9] == "0" { None } else { f[7].parse::<u32>().ok() };
+        }
+    }
+    None
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// A `/proc/net/tcp{,6}` address: hex words, each printed in native byte order, then a hex port.
+fn tcp_endpoint(field: &str) -> Option<(IpAddr, u16)> {
+    let (addr_hex, port_hex) = field.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let words = (0..addr_hex.len() / 8)
+        .map(|i| addr_hex.get(i * 8..i * 8 + 8).and_then(|w| u32::from_str_radix(w, 16).ok()).map(u32::to_ne_bytes))
+        .collect::<Option<Vec<[u8; 4]>>>()?;
+    let addr = match words.as_slice() {
+        [w] if addr_hex.len() == 8 => IpAddr::from(*w),
+        [a, b, c, d] if addr_hex.len() == 32 => {
+            let mut bytes = [0u8; 16];
+            for (i, w) in [a, b, c, d].iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w[..]);
+            }
+            IpAddr::from(bytes)
+        }
+        _ => return None,
+    };
+    Some((canonical_ip(addr), port))
+}
+
+/// First line of a key file, trimmed; None when empty or when it holds characters a header
+/// cannot carry (a CR/LF there would inject headers).
+pub(crate) fn api_key_line(text: &str) -> Option<String> {
+    let key = text.lines().next()?.trim();
+    (!key.is_empty() && key.len() <= 4096 && !key.chars().any(char::is_control)).then(|| key.to_string())
+}
+
+fn fetch_metrics(host: &str, endpoint: &str, bearer: Option<&str>) -> Result<String, String> {
     let port = endpoint
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .ok_or("invalid listener port")?;
+    // One deadline from connect to the last byte: a listener that trickles bytes, in its headers
+    // or its body, cannot hold the sampler.
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::new(
             host.parse().map_err(|_| "only numeric local listen addresses are supported")?,
@@ -548,24 +726,39 @@ fn fetch_metrics(host: &str, endpoint: &str) -> Result<String, String> {
         Duration::from_millis(750),
     )
     .map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_millis(750))).ok();
     stream.set_write_timeout(Some(Duration::from_millis(750))).ok();
-    write!(stream, "GET /metrics HTTP/1.1\r\nHost: {endpoint}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n")
+    // The key is decided on this very connection: only if the socket that accepted it is ours.
+    let bearer = bearer.filter(|_| peer_is_ours(&stream, unsafe { libc::geteuid() }, deadline));
+    let auth = bearer.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
+    write!(stream, "GET /metrics HTTP/1.1\r\nHost: {endpoint}\r\nAccept: text/plain\r\n{auth}Connection: close\r\n\r\n")
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    let read = stream
-        .take((MAX_METRICS_BYTES + 1) as u64)
-        .read_to_end(&mut bytes);
-    if let Err(e) = read {
-        if e.kind() != std::io::ErrorKind::ConnectionReset || bytes.is_empty() {
-            return Err(e.to_string());
+    let mut chunk = [0u8; 16384];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("metrics response too slow".to_string());
+        }
+        stream.set_read_timeout(Some(left.min(Duration::from_millis(750)))).ok();
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > MAX_METRICS_BYTES {
+                    return Err("metrics response too large".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err("metrics response too slow".to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !bytes.is_empty() => break,
+            Err(e) => return Err(e.to_string()),
         }
     }
-    if bytes.len() > MAX_METRICS_BYTES {
-        return Err("metrics response too large".to_string());
-    }
-    let response = String::from_utf8_lossy(&bytes);
-    let (head, body) = response.split_once("\r\n\r\n").ok_or("incomplete HTTP response")?;
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").ok_or("incomplete HTTP response")?;
+    let head = String::from_utf8_lossy(&bytes[..split]);
+    let body = &bytes[split + 4..];
     if !head.lines().next().is_some_and(|line| line.contains(" 200 ")) {
         return Err("metrics endpoint did not return HTTP 200".to_string());
     }
@@ -577,112 +770,229 @@ fn fetch_metrics(host: &str, endpoint: &str) -> Result<String, String> {
             return Err("incomplete HTTP body".to_string());
         }
     }
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(body)
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(body)?
     } else {
-        Ok(body.to_string())
-    }
+        body.to_vec()
+    };
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn decode_chunked(mut body: &str) -> Result<String, String> {
-    let mut decoded = String::new();
+/// Chunked transfer decoding on bytes, with checked lengths: sizes come from the peer, so they
+/// must never index past the buffer, split a UTF-8 character, or overflow.
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoded = Vec::new();
     loop {
-        let (size, rest) = body.split_once("\r\n").ok_or("bad chunk header")?;
-        let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16)
+        let line_end = body.windows(2).position(|w| w == b"\r\n").ok_or("bad chunk header")?;
+        let header = std::str::from_utf8(&body[..line_end]).map_err(|_| "bad chunk header")?;
+        let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "bad chunk size")?;
+        let rest = &body[line_end + 2..];
         if size == 0 {
-            return Ok(decoded);
+            // Optional trailers, then the blank line that ends the body: without it, truncated.
+            let complete = rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+            return if complete { Ok(decoded) } else { Err("truncated chunked body".to_string()) };
         }
-        if rest.len() < size + 2 || decoded.len() + size > MAX_METRICS_BYTES {
-            return Err("invalid or oversized chunk".to_string());
+        let end = size.checked_add(2).filter(|&end| end <= rest.len()).ok_or("truncated chunk")?;
+        if decoded.len().saturating_add(size) > MAX_METRICS_BYTES {
+            return Err("oversized chunk".to_string());
         }
-        decoded.push_str(&rest[..size]);
-        body = &rest[size + 2..];
+        if &rest[size..end] != b"\r\n" {
+            return Err("bad chunk terminator".to_string());
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        body = &rest[end..];
     }
 }
 
-fn parse_metrics(text: &str) -> Metrics {
+pub(crate) fn parse_metrics(text: &str) -> Metrics {
     let mut metrics = Metrics::default();
     for line in text.lines() {
-        if line.starts_with('#') || line.trim().is_empty() {
+        apply_line(&mut metrics, line);
+    }
+    metrics
+}
+
+/// The same metrics split by the value of one label, e.g. a router's `spark_upstream`, which it
+/// adds to every engine sample it re-exports. Lines without that label are left out.
+pub(crate) fn parse_metrics_by(text: &str, label: &str) -> HashMap<String, Metrics> {
+    let mut groups: HashMap<String, Metrics> = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') || !line.contains('{') {
             continue;
         }
-        let name_end = line.find(['{', ' ', '\t']);
-        let Some(name_end) = name_end else { continue };
-        let name = &line[..name_end];
-        let value = line[name_end..]
-            .split_whitespace()
-            .next_back()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite());
-        let Some(value) = value else { continue };
-        let generated = matches!(
-            name,
-            "vllm:generation_tokens_total"
-                | "vllm:generation_tokens"
-                | "sglang:generation_tokens_total"
-                | "sglang:generated_tokens_total"
-                | "tgi_request_generated_tokens_total"
-                | "tgi_request_generated_tokens_sum"
-                | "trt_llm:generation_tokens_total"
-                | "nv_trt_llm_generation_tokens_total"
-                | "ollama_generated_tokens_total"
-                | "ollama:generation_tokens_total"
-                | "ollama:eval_count_total"
-                | "llamacpp:tokens_predicted_total"
-                | "llamacpp:tokens_predicted"
-                | "lmdeploy:generation_tokens_total"
-        );
-        let prompt = matches!(
-            name,
-            "vllm:prompt_tokens_total"
-                | "vllm:prompt_tokens"
-                | "sglang:prompt_tokens_total"
-                | "tgi_request_input_tokens_total"
-                | "tgi_request_input_length_sum"
-                | "trt_llm:prompt_tokens_total"
-                | "nv_trt_llm_prompt_tokens_total"
-                | "ollama_prompt_tokens_total"
-                | "ollama:prompt_tokens_total"
-                | "ollama:prompt_eval_count_total"
-                | "llamacpp:prompt_tokens_total"
-                | "lmdeploy:prompt_tokens_total"
-        );
-        let active = matches!(
-            name,
-            "vllm:num_requests_running"
-                | "sglang:num_running_reqs"
-                | "tgi_batch_current_size"
-                | "ollama_active_requests"
-                | "ollama:num_requests_running"
-                | "llamacpp:requests_processing"
-                | "lmdeploy:num_requests_running"
-        );
-        let queued = matches!(
-            name,
-            "vllm:num_requests_waiting"
-                | "sglang:num_queue_reqs"
-                | "tgi_queue_size"
-                | "ollama_pending_requests"
-                | "llamacpp:requests_deferred"
-                | "lmdeploy:num_requests_waiting"
-        );
-        add(&mut metrics.generated_total, value, generated);
-        add(&mut metrics.prompt_total, value, prompt);
-        add(&mut metrics.active, value, active);
-        add(&mut metrics.queued, value, queued);
-        if name == "sglang:gen_throughput" {
-            metrics.native_tps = Some(value.max(0.0));
+        if let Some(key) = label_value(line, label) {
+            apply_line(groups.entry(key).or_default(), line);
         }
-        if name == "nv_trt_llm_runtime_metrics" {
-            if line.contains("metric_type=\"num_requests_running\"") {
-                add(&mut metrics.active, value, true);
-            } else if line.contains("metric_type=\"num_requests_waiting\"") {
-                add(&mut metrics.queued, value, true);
+    }
+    groups
+}
+
+/// Value of `label` in a Prometheus sample line's `{…}` set, with `\"`, `\\` and `\n` unescaped.
+pub(crate) fn label_value(line: &str, label: &str) -> Option<String> {
+    let name_end = line.find(['{', ' ', '\t'])?;
+    let mut rest = line[name_end..].trim_start().strip_prefix('{')?;
+    loop {
+        rest = rest.trim_start_matches([',', ' ']);
+        if rest.is_empty() || rest.starts_with('}') {
+            return None;
+        }
+        let eq = rest.find('=')?;
+        let key = rest[..eq].trim();
+        let quoted = rest[eq + 1..].trim_start().strip_prefix('"')?;
+        let mut chars = quoted.char_indices();
+        let mut value = String::new();
+        let mut end = None;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => match chars.next()?.1 {
+                    'n' => value.push('\n'),
+                    other => value.push(other),
+                },
+                '"' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => value.push(c),
+            }
+        }
+        let end = end?;
+        if key == label {
+            return Some(value);
+        }
+        rest = &quoted[end + 1..];
+    }
+}
+
+/// A sample's value: the first field after its `{labels}` (which may hold spaces and braces inside
+/// quotes). An optional timestamp may follow the value and must not be read in its place.
+fn sample_value(rest: &str) -> Option<f64> {
+    let mut rest = rest.trim_start();
+    if rest.starts_with('{') {
+        let (mut quoted, mut escaped) = (false, false);
+        let close = rest.char_indices().find_map(|(i, c)| {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '}' if !quoted => return Some(i),
+                _ => {}
+            }
+            None
+        })?;
+        rest = &rest[close + 1..];
+    }
+    rest.split_whitespace().next()?.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// The engine a metric name belongs to.
+fn family_of(name: &str) -> Option<&'static str> {
+    const PREFIXES: [(&str, &str); 9] = [
+        ("vllm:", "vLLM"),
+        ("sglang:", "SGLang"),
+        ("basalt_", "Basalt"),
+        ("tgi_", "TGI"),
+        ("trt_llm:", "TensorRT-LLM"),
+        ("nv_trt_llm", "TensorRT-LLM"),
+        ("ollama", "Ollama"),
+        ("llamacpp:", "llama.cpp"),
+        ("lmdeploy:", "LMDeploy"),
+    ];
+    PREFIXES.iter().find(|(prefix, _)| name.starts_with(prefix)).map(|(_, family)| *family)
+}
+
+fn apply_line(metrics: &mut Metrics, line: &str) {
+    if line.starts_with('#') || line.trim().is_empty() {
+        return;
+    }
+    let name_end = line.find(['{', ' ', '\t']);
+    let Some(name_end) = name_end else { return };
+    let name = &line[..name_end];
+    let Some(value) = sample_value(&line[name_end..]) else { return };
+    let generated = matches!(
+        name,
+        "vllm:generation_tokens_total"
+            | "vllm:generation_tokens"
+            | "sglang:generation_tokens_total"
+            | "sglang:generated_tokens_total"
+            | "tgi_request_generated_tokens_total"
+            | "tgi_request_generated_tokens_sum"
+            | "trt_llm:generation_tokens_total"
+            | "nv_trt_llm_generation_tokens_total"
+            | "ollama_generated_tokens_total"
+            | "ollama:generation_tokens_total"
+            | "ollama:eval_count_total"
+            | "llamacpp:tokens_predicted_total"
+            | "llamacpp:tokens_predicted"
+            | "lmdeploy:generation_tokens_total"
+            | "basalt_generation_tokens_total"
+    );
+    let prompt = matches!(
+        name,
+        "vllm:prompt_tokens_total"
+            | "vllm:prompt_tokens"
+            | "sglang:prompt_tokens_total"
+            | "tgi_request_input_tokens_total"
+            | "tgi_request_input_length_sum"
+            | "trt_llm:prompt_tokens_total"
+            | "nv_trt_llm_prompt_tokens_total"
+            | "ollama_prompt_tokens_total"
+            | "ollama:prompt_tokens_total"
+            | "ollama:prompt_eval_count_total"
+            | "llamacpp:prompt_tokens_total"
+            | "lmdeploy:prompt_tokens_total"
+            | "basalt_prompt_tokens_total"
+    );
+    let active = matches!(
+        name,
+        "vllm:num_requests_running"
+            | "sglang:num_running_reqs"
+            | "tgi_batch_current_size"
+            | "ollama_active_requests"
+            | "ollama:num_requests_running"
+            | "llamacpp:requests_processing"
+            | "lmdeploy:num_requests_running"
+            | "basalt_requests_running"
+    );
+    let queued = matches!(
+        name,
+        "vllm:num_requests_waiting"
+            | "sglang:num_queue_reqs"
+            | "tgi_queue_size"
+            | "ollama_pending_requests"
+            | "llamacpp:requests_deferred"
+            | "lmdeploy:num_requests_waiting"
+            | "basalt_requests_waiting"
+    );
+    add(&mut metrics.generated_total, value, generated);
+    add(&mut metrics.prompt_total, value, prompt);
+    add(&mut metrics.active, value, active);
+    add(&mut metrics.queued, value, queued);
+    if name == "sglang:gen_throughput" {
+        metrics.native_tps = Some(value.max(0.0));
+    }
+    // Basalt's live decode gauge, per model: summed like the counters. It drives Basalt's OUT 5S
+    // (see counters_settle_at_request_end).
+    add(&mut metrics.native_tps, value, name == "basalt_decode_tokens_per_second");
+    let mut runtime = false;
+    if name == "nv_trt_llm_runtime_metrics" {
+        if line.contains("metric_type=\"num_requests_running\"") {
+            add(&mut metrics.active, value, true);
+            runtime = true;
+        } else if line.contains("metric_type=\"num_requests_waiting\"") {
+            add(&mut metrics.queued, value, true);
+            runtime = true;
+        }
+    }
+    if generated || prompt || active || queued || runtime {
+        metrics.family = metrics.family.or(family_of(name));
+        if let Some(model) = label_value(line, "model_name").as_deref().and_then(tidy_model) {
+            // A display list: a few names at most, so a hostile page cannot make it quadratic.
+            if metrics.models.len() < 16 && !metrics.models.contains(&model) {
+                metrics.models.push(model);
             }
         }
     }
-    metrics
 }
 
 fn add(slot: &mut Option<f64>, value: f64, matches: bool) {
@@ -763,7 +1073,7 @@ mod tests {
         let mut baseline = Baseline::new();
         let mut counter = Counter {
             harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), connect_host: "127.0.0.1".into(),
-            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(10.0), generated_total: Some(20.0), native_tps: None,
+            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(10.0), generated_total: Some(20.0), native_tps: None, ..Counter::default()
         };
         assert_eq!(baseline.rates(1.0, &[counter.clone()])[0].output_tps, None);
         baseline.commit(0.0, &[counter.clone()]);
@@ -782,7 +1092,7 @@ mod tests {
         let mut baseline = Baseline::new();
         let mut counter = Counter {
             harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), connect_host: "127.0.0.1".into(),
-            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(0.0), generated_total: Some(0.0), native_tps: None,
+            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(0.0), generated_total: Some(0.0), native_tps: None, ..Counter::default()
         };
         baseline.commit(0.0, &[counter.clone()]);
         counter.generated_total = Some(100.0);
@@ -805,7 +1115,7 @@ mod tests {
         Counter {
             harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), connect_host: "127.0.0.1".into(),
             pid: 1, active: Some(active), queued: None, prompt_total: Some(0.0), generated_total: Some(generated),
-            native_tps: None,
+            native_tps: None, ..Counter::default()
         }
     }
 
@@ -977,7 +1287,7 @@ mod tests {
         let mut baseline = Baseline::new();
         let mut counter = Counter {
             harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), connect_host: "127.0.0.1".into(),
-            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(0.0), generated_total: Some(0.0), native_tps: None,
+            pid: 1, active: Some(1.0), queued: None, prompt_total: Some(0.0), generated_total: Some(0.0), native_tps: None, ..Counter::default()
         };
         baseline.commit(0.0, &[counter.clone()]);
         for tick in 0..12 {
@@ -1015,7 +1325,7 @@ mod tests {
             }
         });
         let process = process(&["vllm", "serve", "model", "--port", &port.to_string()]);
-        let body = fetch_metrics("127.0.0.1", &format!("127.0.0.1:{port}")).unwrap();
+        let body = fetch_metrics("127.0.0.1", &format!("127.0.0.1:{port}"), None).unwrap();
         assert_eq!(parse_metrics(&body).generated_total, Some(100.0));
         let first = sample(&[process.clone()]);
         assert_eq!(first[0].generated_total, Some(100.0));
@@ -1033,5 +1343,299 @@ mod tests {
         let mut counter = discover(&[process(&["python", "-m", "sglang.launch_server"])])[0].clone();
         counter.native_tps = Some(88.0);
         assert_eq!(Baseline::new().rates(1.0, &[counter])[0].output_tps, Some(88.0));
+    }
+
+    #[test]
+    fn sample_values_skip_labels_and_ignore_timestamps() {
+        // A trailing millisecond timestamp is optional in the exposition format; read as the value
+        // it would make an idle engine look like it generates ~1000 tokens/sec.
+        let m = parse_metrics(
+            "vllm:generation_tokens_total{model_name=\"a} b\",engine=\"0\"} 100 1700000000000\n\
+             vllm:num_requests_running 2 1700000000000\n\
+             vllm:num_requests_waiting {model_name=\"m\"} 3\n",
+        );
+        assert_eq!(m.generated_total, Some(100.0));
+        assert_eq!(m.active, Some(2.0));
+        assert_eq!(m.queued, Some(3.0), "whitespace may separate a name from its labels");
+        assert_eq!(m.models, ["a} b", "m"]);
+    }
+
+    #[test]
+    fn chunked_bodies_from_a_hostile_peer_are_errors_not_panics() {
+        assert_eq!(decode_chunked(b"4\r\nab\xc3\xa9\r\n0\r\n\r\n").unwrap(), "ab\u{e9}".as_bytes());
+        assert!(decode_chunked(b"3\r\nab\xc3\xa9\r\n0\r\n\r\n").is_err(), "a size that splits a character");
+        assert!(decode_chunked(format!("{:x}\r\nab\r\n", usize::MAX).as_bytes()).is_err(), "no overflow");
+        assert!(decode_chunked(b"zz\r\n").is_err());
+        assert!(decode_chunked(b"5\r\nab").is_err());
+        assert!(decode_chunked(b"2\r\nab\r\n0\r\n").is_err(), "the blank line after the last chunk is required");
+        assert_eq!(decode_chunked(b"2\r\nab\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(), b"ab");
+    }
+
+    #[test]
+    fn a_key_goes_only_over_a_connection_accepted_by_a_socket_we_own() {
+        // /proc/net/tcp{,6} rows; the kernel prints each address word as a native-endian u32.
+        let v4 = |ip: [u8; 4], port: u16| format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip));
+        let v6 = |ip: std::net::Ipv6Addr, port: u16| -> String {
+            let words: String =
+                ip.octets().chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect();
+            format!("{words}:{port:04X}")
+        };
+        let row_ino = |local: String, remote: String, uid: u32, inode: u32| {
+            format!("   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 {uid:>5} 0 {inode} 1\n")
+        };
+        let row = |local: String, remote: String, uid: u32| row_ino(local, remote, uid, 4242);
+        let table = |rows: Vec<String>| format!("  sl  local_address rem_address st ...\n{}", rows.concat());
+        let (me, root) = (1000, 0);
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let server: SocketAddr = "127.0.0.1:8060".parse().unwrap();
+        let ours = |tcp: Vec<String>, tcp6: Vec<String>| peer_owner_in(&[table(tcp), table(tcp6)], client, server) == Some(me);
+        let lo = [127, 0, 0, 1];
+        // our own end of the connection (local = client) never decides it; the server's end does
+        assert!(ours(vec![row(v4(lo, 50000), v4(lo, 8060), me), row(v4(lo, 8060), v4(lo, 50000), me)], vec![]));
+        assert!(!ours(vec![row(v4(lo, 50000), v4(lo, 8060), me), row(v4(lo, 8060), v4(lo, 50000), root)], vec![]));
+        // no server end in our tables: off the box, or DNAT into a container's namespace
+        assert!(!ours(vec![row(v4(lo, 50000), v4(lo, 8060), me)], vec![]));
+        // another connection to the same port is not this one
+        assert!(!ours(vec![row(v4(lo, 8060), v4(lo, 50001), me)], vec![]));
+        // not accepted yet: no inode, and 5.15/6.1 kernels report such an end as root's
+        let pending = vec![row_ino(v4(lo, 8060), v4(lo, 50000), root, 0)];
+        assert_eq!(peer_owner_in(&[table(pending), String::new()], client, server), None);
+        // a dual-stack listener shows its end in tcp6 as IPv4-mapped
+        let mapped = |port| v6("::ffff:127.0.0.1".parse().unwrap(), port);
+        assert!(ours(vec![], vec![row(mapped(8060), mapped(50000), me)]));
+        // and the same check over IPv6
+        let (c6, s6): (SocketAddr, SocketAddr) = ("[::1]:50000".parse().unwrap(), "[::1]:8060".parse().unwrap());
+        let one = std::net::Ipv6Addr::LOCALHOST;
+        assert_eq!(peer_owner_in(&[String::new(), table(vec![row(v6(one, 8060), v6(one, 50000), me)])], c6, s6), Some(me));
+        // a live connection to a listener this test owns, accepted as a server would
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let accepted = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(peer_is_ours(&stream, unsafe { libc::geteuid() }, deadline));
+        assert!(!peer_is_ours(&stream, unsafe { libc::geteuid() }.wrapping_add(1), deadline));
+        drop(accepted.join());
+    }
+
+    #[test]
+    fn a_listener_that_trickles_bytes_cannot_hold_the_sampler() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.write_all(b"X").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let result = fetch_metrics("127.0.0.1", &format!("127.0.0.1:{port}"), None);
+        assert!(result.unwrap_err().contains("too slow"));
+        assert!(started.elapsed() < Duration::from_millis(2300), "{:?}", started.elapsed());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn basalt_without_its_decode_gauge_shows_no_live_rate_rather_than_counter_spikes() {
+        let basalt = |generated: f64| Counter {
+            harness: "Basalt".into(), endpoint: "127.0.0.1:8060".into(), generated_total: Some(generated),
+            ..Counter::default()
+        };
+        let mut b = Baseline::new();
+        b.commit(0.0, &[basalt(0.0)]);
+        assert_eq!(b.rates(1.0, &[basalt(1200.0)])[0].output_tps, None, "a request-end jump is not a live rate");
+    }
+
+    #[test]
+    fn key_files_must_be_regular_files_and_never_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_key_file(fifo.to_str().unwrap(), None), None, "a FIFO returns at once, with no key");
+        let file = dir.path().join("key");
+        std::fs::write(&file, "abc\n").unwrap();
+        assert_eq!(read_key_file(file.to_str().unwrap(), None).as_deref(), Some("abc"));
+        assert_eq!(read_key_file(file.to_str().unwrap(), Some(u32::MAX - 7)), None, "the owner must match");
+    }
+
+    fn basalt_front(port: u16, key_file: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "/opt/basalt-v0.7.3/.venv/bin/python", "-m", "serve.server",
+            "--engine-bin", "/opt/basalt-v0.7.3/bin/basalt",
+            "--model", "/models/Qwen4-35B-A3B-MXFP8.basalt", "--alias", "qwen4-35b-a3b",
+            "--host", "127.0.0.1", "--port",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.push(port.to_string());
+        if let Some(path) = key_file {
+            args.extend(["--api-key-file".to_string(), path.to_string()]);
+        }
+        args
+    }
+
+    #[test]
+    fn basalt_five_second_columns_follow_its_live_gauges_not_request_end_counters() {
+        // Observed on a live Basalt 0.7.3: generation_tokens_total stays flat for a whole request
+        // and jumps by its full output when the request ends, while the decode gauge reads ~180.
+        let basalt = |prompt: f64, generated: f64, running: f64, live: f64| Counter {
+            harness: "Basalt".into(), endpoint: "127.0.0.1:8060".into(), active: Some(running),
+            prompt_total: Some(prompt), generated_total: Some(generated), native_tps: Some(live),
+            ..Counter::default()
+        };
+        let mut baseline = Baseline::new();
+        baseline.commit(0.0, &[basalt(0.0, 0.0, 0.0, 0.0)]);
+        baseline.commit(1.0, &[basalt(0.0, 0.0, 1.0, 0.0)]); // prefill
+        for _ in 0..6 {
+            let row = &baseline.rates(1.0, &[basalt(0.0, 0.0, 1.0, 180.0)])[0];
+            assert_eq!(row.output_tps, Some(180.0), "decoding reads the gauge, not a flat counter's zero");
+            baseline.commit(1.0, &[basalt(0.0, 0.0, 1.0, 180.0)]);
+        }
+        // the request ends: both counters jump at once, the gauge falls to idle
+        let row = &baseline.rates(1.0, &[basalt(5000.0, 1200.0, 0.0, 0.0)])[0];
+        assert_eq!(row.output_tps, Some(0.0), "no post-request spike");
+        assert_eq!(row.prompt_tps, None, "no live input rate exists, and the 5000-token jump is not one");
+        assert_eq!(row.prompt_5m_tps, Some(625.0), "the 5-minute input average still uses the counter");
+        // the counters still feed the long windows: 1200 tokens over the 8 s watched so far
+        assert_eq!(row.output_1m_tps, Some(150.0));
+        // the busy 5 s windows saw the live 180
+        assert_eq!((row.output_min_tps, row.output_max_tps), (Some(180.0), Some(180.0)));
+        // other harnesses still compute their 5 s rate from counters, gauge as fallback only
+        let mut vllm = basalt(0.0, 0.0, 1.0, 999.0);
+        vllm.harness = "vLLM".into();
+        let mut b = Baseline::new();
+        b.commit(0.0, &[vllm.clone()]);
+        vllm.generated_total = Some(100.0);
+        assert_eq!(b.rates(1.0, &[vllm])[0].output_tps, Some(100.0));
+    }
+
+    #[test]
+    fn discovers_basalt_front_end_but_not_its_engine() {
+        let front = Process { pid: 7, args: basalt_front(8060, Some("/keys/basalt.key")) };
+        let engine = process(&["/opt/basalt-v0.7.3/bin/basalt", "--serve", "--model", "/models/q.basalt", "--gpu", "0"]);
+        let generic = process(&["python", "-m", "serve.server", "--port", "9000"]);
+        let found = discover(&[front, engine, generic]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].harness, "Basalt");
+        assert_eq!(found[0].endpoint, "127.0.0.1:8060");
+        assert_eq!(found[0].model.as_deref(), Some("qwen4-35b-a3b"), "--alias wins over the weights path");
+        assert_eq!(found[0].api_key_file.as_deref(), Some("/keys/basalt.key"));
+        // default port when --port is absent
+        let bare = discover(&[process(&["python", "-m", "serve.server", "--engine-bin", "/x/basalt"])]);
+        assert_eq!(bare[0].endpoint, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn models_come_from_the_command_line_when_metrics_have_none() {
+        let model = |args: &[&str]| discover(&[process(args)])[0].model.clone();
+        assert_eq!(model(&["vllm", "serve", "/models/Qwen3-8B/", "--port", "8001"]).as_deref(), Some("Qwen3-8B"));
+        assert_eq!(model(&["vllm", "serve", "Qwen/Qwen3-8B"]).as_deref(), Some("Qwen/Qwen3-8B"), "hub ids stay whole");
+        assert_eq!(model(&["vllm", "serve", "m", "--served-model-name", "chat"]).as_deref(), Some("chat"));
+        assert_eq!(model(&["llama-server", "-m", "/w/llama-3-8b.Q4_K_M.gguf"]).as_deref(), Some("llama-3-8b.Q4_K_M"));
+        assert_eq!(model(&["python", "-m", "sglang.launch_server", "--model-path", "/m/x"]).as_deref(), Some("x"));
+        // python's own -m names a module, never a model
+        assert_eq!(model(&["python", "-m", "vllm.entrypoints.openai.api_server"]), None);
+        assert_eq!(model(&["ollama", "serve"]), None);
+    }
+
+    #[test]
+    fn parses_basalt_metrics_labels_and_groups_by_upstream() {
+        let text = "basalt_generation_tokens_total{model_name=\"qwen4-35b-a3b\"} 1607562\n\
+                    basalt_prompt_tokens_total{model_name=\"qwen4-35b-a3b\"} 176146192\n\
+                    basalt_requests_running{model_name=\"qwen4-35b-a3b\"} 2\n\
+                    basalt_requests_waiting{model_name=\"qwen4-35b-a3b\"} 1\n\
+                    basalt_decode_tokens_per_second{model_name=\"qwen4-35b-a3b\"} 47.5\n\
+                    basalt_max_context_tokens{model_name=\"other\"} 1048576\n";
+        let m = parse_metrics(text);
+        assert_eq!((m.generated_total, m.prompt_total), (Some(1607562.0), Some(176146192.0)));
+        assert_eq!((m.active, m.queued, m.native_tps), (Some(2.0), Some(1.0), Some(47.5)));
+        assert_eq!(m.models, ["qwen4-35b-a3b"], "only token/request metrics name models");
+        assert_eq!(m.family, Some("Basalt"));
+
+        let routed = "vllm:generation_tokens_total{engine=\"0\",model_name=\"swift\",spark_upstream=\"127.0.0.1:8070\"} 10\n\
+                      basalt_generation_tokens_total{model_name=\"q\",spark_upstream=\"198.51.100.4:8060\"} 20\n\
+                      spark_shim_upstream_inflight{spark_upstream=\"198.51.100.4:8060\"} 3\n\
+                      vllm:generation_tokens_total{model_name=\"unrouted\"} 99\n";
+        let groups = parse_metrics_by(routed, "spark_upstream");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups["127.0.0.1:8070"].generated_total, Some(10.0));
+        assert_eq!(groups["127.0.0.1:8070"].family, Some("vLLM"));
+        assert_eq!(groups["198.51.100.4:8060"].generated_total, Some(20.0));
+        assert_eq!(groups["198.51.100.4:8060"].family, Some("Basalt"));
+    }
+
+    #[test]
+    fn label_values_unescape_and_never_match_inside_another_value() {
+        let line = r#"m{a="x,model_name=\"fake\"",model_name="real \"one\"",b="z"} 1"#;
+        assert_eq!(label_value(line, "model_name").as_deref(), Some("real \"one\""));
+        assert_eq!(label_value(line, "b").as_deref(), Some("z"));
+        assert_eq!(label_value(line, "missing"), None);
+        assert_eq!(label_value("m 1", "model_name"), None);
+        assert_eq!(label_value(r#"m{a="unterminated} 1"#, "a"), None);
+    }
+
+    #[test]
+    fn api_key_lines_reject_header_injection() {
+        assert_eq!(api_key_line("  abc123  \nsecond line").as_deref(), Some("abc123"));
+        assert_eq!(api_key_line("\n"), None);
+        assert_eq!(api_key_line("ab\rX-Evil: 1"), None);
+        assert_eq!(api_key_line(""), None);
+    }
+
+    /// Serve /metrics once and report the Authorization header the scrape carried.
+    fn one_scrape_auth(listener: std::net::TcpListener) -> std::thread::JoinHandle<Option<String>> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let auth = String::from_utf8_lossy(&request)
+                .lines()
+                .find_map(|l| l.strip_prefix("Authorization: ").map(str::to_string));
+            let body = "basalt_generation_tokens_total{model_name=\"qwen4-35b-a3b\"} 77\n";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            auth
+        })
+    }
+
+    #[test]
+    fn scrape_sends_an_owned_key_and_reads_the_model_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("basalt.key");
+        std::fs::write(&key, "test-key-123\n").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = one_scrape_auth(listener);
+        // our own pid: a process this user owns, naming a key file this user owns
+        let me = Process { pid: std::process::id(), args: basalt_front(port, Some(key.to_str().unwrap())) };
+        let found = sample(&[me]);
+        assert_eq!(server.join().unwrap().as_deref(), Some("Bearer test-key-123"));
+        assert_eq!(found[0].generated_total, Some(77.0));
+        assert_eq!(found[0].model.as_deref(), Some("qwen4-35b-a3b"));
+    }
+
+    #[test]
+    fn scrape_withholds_the_key_from_a_process_owned_by_someone_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("basalt.key");
+        std::fs::write(&key, "test-key-123\n").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = one_scrape_auth(listener);
+        // pid 1 belongs to root: a look-alike naming our key file must not receive it
+        let impostor = Process { pid: 1, args: basalt_front(port, Some(key.to_str().unwrap())) };
+        sample(&[impostor]);
+        assert_eq!(server.join().unwrap(), None);
     }
 }

@@ -334,9 +334,16 @@ if command -v python3 >/dev/null 2>&1; then
 INFERENCE=$(python3 - 2>/dev/null <<'PY'
 import concurrent.futures
 import glob
+import http.client
 import math
+import os
+import re
+import socket
+import stat
+import struct
 import subprocess
-import urllib.request
+import threading
+import time
 
 MAX = 4 * 1024 * 1024
 GENERATED = {
@@ -347,6 +354,7 @@ GENERATED = {
     "ollama_generated_tokens_total", "ollama:generation_tokens_total",
     "ollama:eval_count_total", "llamacpp:tokens_predicted_total",
     "llamacpp:tokens_predicted", "lmdeploy:generation_tokens_total",
+    "basalt_generation_tokens_total",
 }
 PROMPT = {
     "vllm:prompt_tokens_total", "vllm:prompt_tokens",
@@ -355,17 +363,18 @@ PROMPT = {
     "nv_trt_llm_prompt_tokens_total", "ollama_prompt_tokens_total",
     "ollama:prompt_tokens_total", "ollama:prompt_eval_count_total",
     "llamacpp:prompt_tokens_total", "lmdeploy:prompt_tokens_total",
+    "basalt_prompt_tokens_total",
 }
 ACTIVE = {
     "vllm:num_requests_running", "sglang:num_running_reqs",
     "tgi_batch_current_size", "ollama_active_requests",
     "ollama:num_requests_running", "llamacpp:requests_processing",
-    "lmdeploy:num_requests_running",
+    "lmdeploy:num_requests_running", "basalt_requests_running",
 }
 QUEUED = {
     "vllm:num_requests_waiting", "sglang:num_queue_reqs", "tgi_queue_size",
     "ollama_pending_requests", "llamacpp:requests_deferred",
-    "lmdeploy:num_requests_waiting",
+    "lmdeploy:num_requests_waiting", "basalt_requests_waiting",
 }
 
 def executable(args, name):
@@ -399,7 +408,202 @@ def identify(args):
         return "llama.cpp", 8080
     if executable(lower, "lmdeploy") and any(lower[i:i+2] == ["serve", "api_server"] for i in range(len(lower)-1)):
         return "LMDeploy", 23333
+    # Basalt's HTTP front end (python -m serve.server --engine-bin .../basalt); its engine child
+    # (basalt --serve) listens on nothing and is deliberately not matched.
+    if "serve.server" in lower and has("basalt"):
+        return "Basalt", 8080
     return None
+
+def tidy_model(raw):
+    raw = (raw or "").strip()
+    name = raw
+    if raw[:1] in ("/", ".", "~"):
+        name = raw.rstrip("/").rsplit("/", 1)[-1]
+        for ext in (".gguf", ".basalt", ".safetensors", ".bin"):
+            if name.endswith(ext):
+                name = name[:-len(ext)]
+                break
+    if not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    return name[:128]
+
+def model_from_args(args, harness):
+    def after(word):
+        for i, a in enumerate(args):
+            if a.rsplit("/", 1)[-1] == word and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                return args[i + 1]
+        return None
+    raw = option(args, ("--served-model-name", "--alias", "--model-name"))
+    if raw is None:
+        if harness == "vLLM":
+            raw = after("serve") or option(args, ("--model",))
+        elif harness == "llama.cpp":
+            raw = option(args, ("-m", "--model", "-hf", "--hf-repo"))
+        elif harness == "SGLang":
+            raw = option(args, ("--model-path", "--model"))
+        elif harness == "TGI":
+            raw = option(args, ("--model-id",))
+        elif harness == "TensorRT-LLM":
+            raw = after("trtllm-serve") or option(args, ("--model",))
+        elif harness == "LMDeploy":
+            raw = after("api_server")
+        else:
+            raw = option(args, ("--model",))
+    return tidy_model(raw) if raw is not None else None
+
+MAPPED = b"\0" * 10 + b"\xff\xff"
+
+def tcp_endpoint(field):
+    # A /proc/net/tcp{,6} address: hex words, each printed in native byte order, then a hex port.
+    addr_hex, port_hex = field.split(":")
+    addr = b"".join(struct.pack("=I", int(addr_hex[i:i + 8], 16)) for i in range(0, len(addr_hex), 8))
+    if len(addr) == 16 and addr[:12] == MAPPED:
+        addr = addr[12:]
+    return addr, int(port_hex, 16)
+
+def canonical(address):
+    host, port = address[0], address[1]
+    packed = socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host.split("%")[0])
+    if len(packed) == 16 and packed[:12] == MAPPED:
+        packed = packed[12:]
+    return packed, port
+
+def peer_owner(server_end, client_end):
+    # Owner of the server's end of this connection once accepted (a nonzero socket inode); None
+    # while it is unaccepted or absent from our tables.
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = open(path).read().splitlines()[1:]
+        except (OSError, IOError):
+            continue
+        for row in rows:
+            f = row.split()
+            if len(f) < 10:
+                continue
+            try:
+                if tcp_endpoint(f[1]) == server_end and tcp_endpoint(f[2]) == client_end:
+                    return None if f[9] == "0" else int(f[7])
+            except (ValueError, struct.error):
+                continue
+    return None
+
+def peer_is_ours(sock, until):
+    # Decided on the open connection, just before any key is written: both ends of a local
+    # connection appear in the kernel's tables, and the server's end (our peer address as its
+    # local one, our address as its remote one) carries the owner of the listener that accepted
+    # it. Off-box, another network namespace or a port someone else owns: no key. Until the server
+    # accepts, its end has no inode and some kernels (5.15, 6.1) report it as root's: wait briefly
+    # for the accept, and trust only an accepted end.
+    try:
+        server_end, client_end = canonical(sock.getpeername()), canonical(sock.getsockname())
+    except (OSError, ValueError):
+        return False
+    uid = os.geteuid()
+    while True:
+        owner = peer_owner(server_end, client_end)
+        if owner is not None:
+            return owner == uid
+        if time.time() >= until:
+            return False
+        time.sleep(0.01)
+
+def owned_api_key(pid, path):
+    # The key a server was started with (--api-key-file), read the way Basalt reads it: first line,
+    # trimmed. Only when that process and the file belong to this user (and, checked later on the
+    # connection itself, the listener that accepts the scrape), so another local user can neither
+    # start a look-alike naming one of our files nor take the port and receive its first line. A
+    # relative path is the server's own, resolved from its working directory. Never printed.
+    try:
+        uid = os.geteuid()
+        if os.stat("/proc/%d" % pid).st_uid != uid:
+            return None
+        if not os.path.isabs(path):
+            path = os.path.join("/proc/%d/cwd" % pid, path)
+        # Non-blocking, and regular files only: a FIFO swapped in must not stall the collector.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != uid or not stat.S_ISREG(st.st_mode):
+                return None
+            head = os.read(fd, 8192)
+        finally:
+            os.close(fd)
+        key = head.decode("utf-8").splitlines()[0].strip()
+    except (OSError, IOError, UnicodeDecodeError, IndexError):
+        return None
+    if not key or len(key) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in key):
+        return None
+    return key
+
+def label_value(line, start, key):
+    # The value of one label in a sample's {...} set, tokenized with quotes and escapes respected,
+    # so neither `backup_model_name` nor a value that contains `model_name="` can stand in for it.
+    rest = line[start:].lstrip()
+    if not rest.startswith("{"):
+        return None
+    i, n = 1, len(rest)
+    while i < n:
+        while i < n and rest[i] in ", \t":
+            i += 1
+        if i >= n or rest[i] == "}":
+            return None
+        eq = rest.find("=", i)
+        if eq < 0:
+            return None
+        name = rest[i:eq].strip()
+        j = eq + 1
+        while j < n and rest[j] in " \t":
+            j += 1
+        if j >= n or rest[j] != '"':
+            return None
+        j += 1
+        value = []
+        while j < n and rest[j] != '"':
+            if rest[j] == "\\" and j + 1 < n:
+                value.append("\n" if rest[j + 1] == "n" else rest[j + 1])
+                j += 2
+            else:
+                value.append(rest[j])
+                j += 1
+        if j >= n:
+            return None
+        if name == key:
+            return "".join(value)
+        i = j + 1
+    return None
+
+def sample_value(line, start):
+    # A sample's value follows its name and {labels}; an optional timestamp may follow the value.
+    rest = line[start:].lstrip()
+    if rest.startswith("{"):
+        quoted = escaped = False
+        for i, c in enumerate(rest):
+            if escaped:
+                escaped = False
+            elif quoted:
+                if c == "\\":
+                    escaped = True
+                elif c == '"':
+                    quoted = False
+            elif c == '"':
+                quoted = True
+            elif c == "}":
+                rest = rest[i + 1:]
+                break
+        else:
+            return None
+    fields = rest.split()
+    if not fields:
+        return None
+    try:
+        value = float(fields[0])
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+def model_label(line, start):
+    raw = label_value(line, start, "model_name")
+    return tidy_model(raw) if raw is not None else None
 
 def discover():
     found = {}
@@ -429,8 +633,9 @@ def discover():
         endpoint = ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
         key = harness + "|" + endpoint
         if key not in found:
-            found[key] = (harness, endpoint, host, int(path.split("/")[2]), port)
-    return sorted(found.values())
+            found[key] = (harness, endpoint, host, int(path.split("/")[2]), port,
+                          model_from_args(args, harness), option(args, ("--api-key-file",)) or None)
+    return sorted(found.values(), key=lambda s: (s[1], s[0]))
 
 def resolve_container_ports(servers):
     containerized = False
@@ -447,13 +652,15 @@ def resolve_container_ports(servers):
     template = "{{.State.Pid}} {{range $port, $bindings := .NetworkSettings.Ports}}{{if $bindings}}{{$port}}={{(index $bindings 0).HostIp}}:{{(index $bindings 0).HostPort}},{{end}}{{end}}"
     for runtime in ("docker", "podman"):
         try:
-            ps = subprocess.run([runtime, "ps", "-q"], capture_output=True, text=True, timeout=2)
+            ps = subprocess.run([runtime, "ps", "-q"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, timeout=2)
             if ps.returncode:
                 continue
             ids = ps.stdout.split()
             if not ids:
                 return servers
-            inspected = subprocess.run([runtime, "inspect", "--format", template] + ids, capture_output=True, text=True, timeout=2)
+            inspected = subprocess.run([runtime, "inspect", "--format", template] + ids, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, universal_newlines=True, timeout=2)
             if inspected.returncode:
                 continue
         except (OSError, subprocess.SubprocessError):
@@ -465,7 +672,7 @@ def resolve_container_ports(servers):
                 continue
             by_pid[int(fields[0])] = fields[1:]
         resolved = []
-        for harness, endpoint, host, pid, port in servers:
+        for harness, endpoint, host, pid, port, model, keyfile in servers:
             for mapping in by_pid.get(pid, []):
                 prefix = "%d/tcp=" % port
                 if not mapping.startswith(prefix):
@@ -479,7 +686,7 @@ def resolve_container_ports(servers):
                 if mapped_port.isdigit():
                     host, port = mapped_host, int(mapped_port)
                     endpoint = ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
-            resolved.append((harness, endpoint, host, pid, port))
+            resolved.append((harness, endpoint, host, pid, port, model, keyfile))
         return resolved
     return servers
 
@@ -487,16 +694,44 @@ def add(metrics, key, value):
     metrics[key] = metrics.get(key, 0.0) + max(0.0, value)
 
 def scrape(server):
-    harness, endpoint, host, pid, port = server
-    url_host = "[%s]" % host if ":" in host else host
-    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers={"Accept": "text/plain"})
+    harness, endpoint, host, pid, port, model, keyfile = server
+    key = owned_api_key(pid, keyfile) if keyfile else None
     metrics = {}
+    models = []
+    # http.client follows no redirects and uses no proxy: the request reaches this listener only.
+    conn = http.client.HTTPConnection(host, port, timeout=0.75)
+    watchdog = None
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=0.75) as response:
-            body = response.read(MAX + 1)
-            if len(body) > MAX:
-                raise ValueError("metrics too large")
+        conn.connect()
+        sock = conn.sock
+        expired = threading.Event()
+
+        def expire():
+            # One deadline for the whole exchange, headers and chunk framing included: shutting
+            # the socket wakes any read still blocked on a listener that trickles bytes. The flag
+            # makes whatever was read by then a failed scrape, never a partial one.
+            expired.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(1.5, expire)
+        watchdog.daemon = True
+        watchdog.start()
+        headers = {"Accept": "text/plain"}
+        if key and peer_is_ours(sock, time.time() + 0.5):
+            headers["Authorization"] = "Bearer " + key
+        conn.request("GET", "/metrics", headers=headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("HTTP %d" % response.status)
+        body = response.read(MAX + 1)
+        if len(body) > MAX:
+            raise ValueError("metrics too large")
+        length = response.getheader("Content-Length")
+        if expired.is_set() or (length is not None and length.strip().isdigit() and len(body) != int(length)):
+            raise ValueError("incomplete metrics response")
         for line in body.decode("utf-8", "replace").splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -504,39 +739,58 @@ def scrape(server):
             if not ends:
                 continue
             name = line[:min(ends)]
-            try:
-                value = float(line.split()[-1])
-            except (ValueError, IndexError):
+            value = sample_value(line, min(ends))
+            if value is None:
                 continue
-            if not math.isfinite(value):
-                continue
+            counted = False
             if name in GENERATED:
                 add(metrics, "generated", value)
+                counted = True
             if name in PROMPT:
                 add(metrics, "prompt", value)
+                counted = True
             if name in ACTIVE:
                 add(metrics, "active", value)
+                counted = True
             if name in QUEUED:
                 add(metrics, "queued", value)
+                counted = True
             if name == "sglang:gen_throughput":
                 metrics["native"] = max(0.0, value)
+            if name == "basalt_decode_tokens_per_second":
+                add(metrics, "native", value)
             if name == "nv_trt_llm_runtime_metrics":
                 if 'metric_type="num_requests_running"' in line:
                     add(metrics, "active", value)
+                    counted = True
                 elif 'metric_type="num_requests_waiting"' in line:
                     add(metrics, "queued", value)
+                    counted = True
+            if counted and len(models) < 16:
+                label = model_label(line, min(ends))
+                if label and label not in models:
+                    models.append(label)
     except Exception:
         pass
-    return harness, endpoint, pid, metrics
+    finally:
+        if watchdog:
+            # Joined before the close, so a firing watchdog can never shut a recycled descriptor.
+            watchdog.cancel()
+            watchdog.join()
+        conn.close()
+    if models:
+        model = ", ".join(models)
+    return harness, endpoint, pid, metrics, model
 
 def esc(value):
     return str(value).replace("%", "%25").replace("|", "%7C").replace("\r", "").replace("\n", "")
 
 servers = resolve_container_ports(discover())
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(servers) or 1)) as pool:
-    for harness, endpoint, pid, metrics in pool.map(scrape, servers):
+    for harness, endpoint, pid, metrics, model in pool.map(scrape, servers):
         fields = [metrics.get(k, -1) for k in ("active", "queued", "prompt", "generated", "native")]
-        print("inference=%s|%s|%d|%s" % (esc(harness), esc(endpoint), pid, "|".join("%.6f" % v for v in fields)))
+        print("inference=%s|%s|%d|%s|%s" % (esc(harness), esc(endpoint), pid,
+                                             "|".join("%.6f" % v for v in fields), esc(model or "")))
 PY
 )
 fi

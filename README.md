@@ -139,10 +139,12 @@ knobs, troubleshooting — is in the [setup guide](docs/SETUP.md).
   `/metrics` counters over a rolling five-second window (or its native throughput gauge
   when counters are unavailable). Brief scrape failures do not immediately reset the rate.
   A server started with `--api-key-file` (Basalt protects `/metrics`) is scraped with that key,
-  read on the box only when the server process and the key file both belong to the SSH user;
-  the key goes to that listener alone and never into the frame. Basalt's token counters move
-  only when a request finishes, so its `OUT 5S` is its live decode gauge and its `IN 5S` stays
-  `—` (it exports no live input rate); its longer columns still average the counters.
+  read on the box only when the server process, the key file and every listening socket that
+  could take the connection belong to the SSH user (a container's published port belongs to its
+  proxy, so it gets no key). The key goes to that listener alone, redirects are refused, and it
+  never enters the frame. Basalt's token counters move only when a request finishes, so its
+  `OUT 5S` is its live decode gauge (`—` if a scrape lacks one) and its `IN 5S` stays `—` (it
+  exports no live input rate); its longer columns still average the counters.
   These are listener-wide totals, not separate client-request
   sessions. The first sample and harnesses that do not export a metric show `—`, never a fake
   zero. Remote discovery uses `python3`'s standard library when present; no package, agent,
@@ -175,7 +177,8 @@ knobs, troubleshooting — is in the [setup guide](docs/SETUP.md).
   fails health raises an alert. The router refreshes its copy of engine metrics every few
   seconds, so this tab's rates move in those steps and leave `MIN`/`MAX` to the station tabs,
   which read each engine directly. The key is read from KEYFILE at each poll and handed to
-  `curl` on stdin, never on a command line; redirects are not followed.
+  `curl` on stdin, never on a command line; curl ignores `~/.curlrc` and follows no redirects.
+  A malformed upstream entry is noted on the tab instead of being shown as a row.
 - **NET** — true interval deltas (bytes/sec) per interface, with link speed where known.
 - **DISK** — real mounts with fstype, usage bar, free/total.
 - **TOP PROCS** — union of the top processes by CPU *and* by memory, so a big idle

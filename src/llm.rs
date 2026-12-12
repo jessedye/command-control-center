@@ -16,10 +16,12 @@ use crate::collect::run_bounded;
 use crate::inference::{self, Baseline, Counter, Metrics};
 use crate::snapshot::{LlmRouter, LlmUpstream, UpstreamState};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// More upstreams than any real router has; a response past it is refused before any work.
+const MAX_UPSTREAMS: usize = 256;
 const FETCH_TIMEOUT_SECS: u64 = 5;
 /// spark-shim re-serves each engine's metrics from a copy it refreshes every 3 s, so most 1 s polls
 /// return the copy already seen. A repeat within this long of the last change carries no news and
@@ -43,22 +45,23 @@ pub fn tab_name(label: &str) -> String {
 }
 
 /// Check and normalize a router URL: http(s) only, a host, no embedded credentials (the key
-/// belongs in KEYFILE, never in a URL that lands in shell history and process lists).
+/// belongs in KEYFILE, never in a URL that lands in shell history and process lists). Errors never
+/// echo the value, which may carry exactly such credentials.
 pub fn normalize_url(raw: &str) -> Result<String, String> {
     let url = raw.trim().trim_end_matches('/');
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| format!("router URL must start with http:// or https://, got '{raw}'"))?;
+        .ok_or_else(|| "router URL must start with http:// or https://".to_string())?;
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
-        return Err(format!("router URL '{raw}' has no host"));
+        return Err("router URL has no host".to_string());
     }
     if authority.contains('@') {
         return Err("router URL must not embed credentials; put the key in a KEYFILE".to_string());
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) || url.contains(['?', '#']) {
-        return Err(format!("router URL '{raw}' must be a plain base URL"));
+        return Err("router URL must be a plain base URL (no spaces, query or fragment)".to_string());
     }
     Ok(url.to_string())
 }
@@ -100,23 +103,25 @@ impl LlmCollector {
         };
         let base = self.spec.url.as_str();
         let key = key.as_deref();
-        let (telemetry, metrics, catalog) = std::thread::scope(|scope| {
-            let metrics = scope.spawn(|| fetch(&format!("{base}/metrics"), key, "text/plain"));
-            let catalog = scope.spawn(|| fetch(&format!("{base}/v1/spark/models"), key, "application/json"));
-            let telemetry = fetch(&format!("{base}/v1/spark/telemetry"), key, "application/json");
-            let join = |h: std::thread::ScopedJoinHandle<'_, Result<String, String>>| {
-                h.join().unwrap_or_else(|_| Err("request thread panicked".to_string()))
-            };
-            (telemetry, join(metrics), join(catalog))
+        // Each response is timed when it arrives: the counters come from /metrics (or, without
+        // engine metrics, the telemetry), and a slow catalog must not stretch their interval.
+        let timed = |path: &str, accept: &str| (fetch(&format!("{base}{path}"), key, accept), Instant::now());
+        let ((telemetry, telemetry_at), (metrics, metrics_at), catalog) = std::thread::scope(|scope| {
+            let metrics = scope.spawn(|| timed("/metrics", "text/plain"));
+            let catalog = scope.spawn(|| timed("/v1/spark/models", "application/json").0);
+            let telemetry = timed("/v1/spark/telemetry", "application/json");
+            let panicked = || Err("request thread panicked".to_string());
+            let metrics = metrics.join().unwrap_or_else(|_| (panicked(), Instant::now()));
+            (telemetry, metrics, catalog.join().unwrap_or_else(|_| panicked()))
         });
         let telemetry = telemetry.map_err(|e| format!("telemetry: {e}"))?;
+        let now = if metrics.is_ok() { metrics_at } else { telemetry_at };
         let mut notes = Vec::new();
         let metrics = metrics.map_err(|e| notes.push(format!("metrics: {e}"))).ok();
         let catalog = catalog.map_err(|e| notes.push(format!("models: {e}"))).ok();
         let (mut router, mut counters) =
             build(&self.spec, &mut self.engines, &telemetry, metrics.as_deref(), catalog.as_deref())?;
         router.notes.extend(notes);
-        let now = Instant::now();
         drop_cache_repeats(&mut self.seen, &mut counters, now.duration_since(self.started).as_secs_f64());
         let dt = self.prev_at.map(|at| now.duration_since(at).as_secs_f64()).unwrap_or(0.0);
         let sessions = self.baseline.rates(dt, &counters);
@@ -152,16 +157,23 @@ fn drop_cache_repeats(seen: &mut HashMap<String, ([Option<u64>; 5], f64)>, count
             }
         }
     }
-    let live: Vec<&str> = counters.iter().map(|c| c.endpoint.as_str()).collect();
-    seen.retain(|endpoint, _| live.contains(&endpoint.as_str()));
+    let live: HashSet<&str> = counters.iter().map(|c| c.endpoint.as_str()).collect();
+    seen.retain(|endpoint, _| live.contains(endpoint.as_str()));
 }
 
 fn read_key(path: &str) -> Result<String, String> {
     use std::io::Read as _;
-    let mut head = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(8192).read_to_end(&mut head))
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
         .map_err(|e| format!("key file {path}: {e}"))?;
+    if !file.metadata().map_err(|e| format!("key file {path}: {e}"))?.is_file() {
+        return Err(format!("key file {path}: not a regular file"));
+    }
+    let mut head = Vec::new();
+    file.take(8192).read_to_end(&mut head).map_err(|e| format!("key file {path}: {e}"))?;
     String::from_utf8(head)
         .ok()
         .as_deref()
@@ -171,14 +183,15 @@ fn read_key(path: &str) -> Result<String, String> {
 
 /// One GET through curl. The body comes back only on a 2xx; the status is appended by
 /// `--write-out` so an auth failure reads as one instead of as unparsable JSON. Redirects are not
-/// followed, so the key can never be forwarded to another host.
+/// followed, so the key can never be forwarded to another host. `--disable` (which must come
+/// first) keeps a `~/.curlrc` from adding options such as a trace that would log the header.
 fn fetch(url: &str, key: Option<&str>, accept: &str) -> Result<String, String> {
     fetch_via("curl", url, key, accept)
 }
 
 fn fetch_via(curl: &str, url: &str, key: Option<&str>, accept: &str) -> Result<String, String> {
     let mut args: Vec<String> = [
-        "--silent", "--show-error", "--proto", "=http,https", "--max-redirs", "0",
+        "--disable", "--globoff", "--silent", "--show-error", "--proto", "=http,https", "--max-redirs", "0",
         "--max-time", &FETCH_TIMEOUT_SECS.to_string(), "--max-filesize", &MAX_BYTES.to_string(),
         "--header", &format!("Accept: {accept}"), "--write-out", "\n%{http_code}",
     ]
@@ -217,6 +230,11 @@ fn fetch_via(curl: &str, url: &str, key: Option<&str>, accept: &str) -> Result<S
     Ok(body.to_string())
 }
 
+/// A URL from the router, shortened for a note.
+fn trunc(url: &str) -> String {
+    url.chars().filter(|c| !c.is_control()).take(60).collect()
+}
+
 fn host_port(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     rest.split('/').next().unwrap_or(rest)
@@ -247,9 +265,29 @@ fn build(
         .and_then(Value::as_object)
         .filter(|u| !u.is_empty())
         .ok_or("router reports no upstreams")?;
+    if upstreams.len() > MAX_UPSTREAMS {
+        return Err(format!("router reports {} upstreams; ccc shows at most {MAX_UPSTREAMS}", upstreams.len()));
+    }
+    let mut notes = Vec::new();
     let by_upstream: HashMap<String, Metrics> =
         metrics.map(|text| inference::parse_metrics_by(text, "spark_upstream")).unwrap_or_default();
-    let catalog: Option<Value> = catalog.and_then(|text| serde_json::from_str(text).ok());
+    if metrics.is_some_and(|text| by_upstream.is_empty() && text.trim_start().starts_with('<')) {
+        notes.push("metrics: not Prometheus text".to_string());
+    }
+    let catalog: Option<Value> = catalog.and_then(|text| {
+        let parsed = serde_json::from_str::<Value>(text).ok().filter(Value::is_object);
+        if parsed.is_none() {
+            notes.push("models: not a JSON object".to_string());
+        }
+        parsed
+    });
+    // spark-shim labels engine metrics by host:port, so upstreams sharing one (paths behind a
+    // reverse proxy) cannot be told apart there: they keep the router's own counters, each under
+    // its full URL so their rate histories stay separate.
+    let mut per_authority: HashMap<&str, usize> = HashMap::new();
+    for url in upstreams.keys() {
+        *per_authority.entry(host_port(url)).or_default() += 1;
+    }
     let active_models: Option<Vec<String>> = catalog.as_ref().and_then(|c| c.get("data")?.as_array()).map(|models| {
         models
             .iter()
@@ -260,7 +298,17 @@ fn build(
 
     let mut rows: Vec<(LlmUpstream, Counter)> = Vec::new();
     for (url, item) in upstreams {
+        // A malformed entry is reported, never shown as a healthy-looking row.
+        if !item.is_object() {
+            notes.push(format!("upstream {}: not an object", trunc(url)));
+            continue;
+        }
+        let Some(healthy) = item.get("healthy").and_then(Value::as_bool) else {
+            notes.push(format!("upstream {}: no health flag", trunc(url)));
+            continue;
+        };
         let endpoint = host_port(url).to_string();
+        let shared = per_authority.get(endpoint.as_str()).copied().unwrap_or(0) > 1;
         let node = item
             .get("node")
             .and_then(Value::as_str)
@@ -277,14 +325,14 @@ fn build(
             .and_then(Value::as_array)
             .map(|m| m.iter().filter_map(Value::as_str).filter_map(inference::tidy_model).collect())
             .unwrap_or_default();
-        let healthy = item.get("healthy").and_then(Value::as_bool).unwrap_or(false);
         let inflight = item.get("inflight").and_then(number);
         let waiting = item.get("waiting").and_then(number);
         let requests = item.get("requests").and_then(number).unwrap_or(0.0);
-        let engine = by_upstream.get(&endpoint).filter(|m| m.family.is_some());
+        let engine = by_upstream.get(&endpoint).filter(|m| m.family.is_some() && !shared);
         if let Some(family) = engine.and_then(|m| m.family) {
             engines.insert(endpoint.clone(), family);
         }
+        let known_engine = if shared { None } else { engines.get(&endpoint).copied() };
         let state = if healthy {
             UpstreamState::Serving
         } else {
@@ -300,15 +348,17 @@ fn build(
         } else {
             Some(models.join(", "))
         };
-        let mut counter = Counter { endpoint: endpoint.clone(), model: model.clone(), ..Counter::default() };
-        match (engine, engines.get(&endpoint)) {
+        let history_key = if shared { url.clone() } else { endpoint.clone() };
+        let mut counter = Counter { endpoint: history_key, model: model.clone(), ..Counter::default() };
+        match (engine, known_engine) {
             (Some(m), _) => {
                 counter.harness = m.family.unwrap_or("—").to_string();
                 counter.active = m.active.or(inflight);
                 counter.queued = m.queued.or(waiting);
                 counter.prompt_total = m.prompt_total;
                 counter.generated_total = m.generated_total;
-                counter.native_tps = m.native_tps;
+                // A DOWN upstream's gauge is the router's last cached copy, not a live rate.
+                counter.native_tps = m.native_tps.filter(|_| state != UpstreamState::Down);
             }
             // Seen before but missing now: a gap, so the windows hold briefly instead of resetting.
             (None, Some(family)) => {
@@ -354,8 +404,14 @@ fn build(
             .then_with(|| a.node_label.as_deref().unwrap_or(&a.node).cmp(b.node_label.as_deref().unwrap_or(&b.node)))
             .then_with(|| a.url.cmp(&b.url))
     });
-    let live: Vec<String> = rows.iter().map(|(u, _)| host_port(&u.url).to_string()).collect();
-    engines.retain(|endpoint, _| live.contains(endpoint));
+    if rows.is_empty() {
+        return Err(format!("router reports no usable upstreams ({})", notes.join("; ")));
+    }
+    if per_authority.values().any(|&n| n > 1) {
+        notes.push("some upstreams share a host:port; they show the router's own counters".to_string());
+    }
+    let live: HashSet<&str> = rows.iter().map(|(u, _)| host_port(&u.url)).collect();
+    engines.retain(|endpoint, _| live.contains(endpoint.as_str()));
 
     let mut routing: Vec<(String, u64)> = tel
         .get("routing")
@@ -371,7 +427,7 @@ fn build(
             .as_ref()
             .and_then(|c| c.get("default_model")?.as_str().and_then(inference::tidy_model)),
         upstreams: rows.iter().map(|(u, _)| u.clone()).collect(),
-        notes: Vec::new(),
+        notes,
     };
     Ok((router, rows.into_iter().map(|(_, c)| c).collect()))
 }
@@ -534,12 +590,57 @@ mod tests {
         assert_eq!(normalize_url("http://192.0.2.3:8080").unwrap(), "http://192.0.2.3:8080");
         assert!(normalize_url("ftp://llm.example").is_err());
         assert!(normalize_url("https://user:pw@llm.example").is_err());
+        assert!(!normalize_url("ftp://user:hunter2@llm.example").unwrap_err().contains("hunter2"), "errors never echo the URL");
         assert!(normalize_url("https://").is_err());
         assert!(normalize_url("https://llm.example/?k=1").is_err());
         assert_eq!(station_address("jessedye@192.0.2.4"), "192.0.2.4");
         assert_eq!(station_address("[2001:db8::1]"), "2001:db8::1");
         assert_eq!(host_of("[2001:db8::1]:8080"), "2001:db8::1");
         assert_eq!(host_port("http://198.51.100.4:8060/v1"), "198.51.100.4:8060");
+    }
+
+    #[test]
+    fn malformed_upstreams_are_reported_not_shown_as_rows() {
+        let mut engines = HashMap::new();
+        let tel = r#"{"upstreams": {"http://192.0.2.9:8060": null, "http://192.0.2.9:8070": {"inflight": 0},
+            "http://127.0.0.1:8070": {"healthy": true, "models": ["swift"]}}}"#;
+        let (router, counters) = build(&spec(), &mut engines, tel, Some("<html>oops</html>"), Some("<html>")).unwrap();
+        assert_eq!((router.upstreams.len(), counters.len()), (1, 1));
+        let notes = router.notes.join("\n");
+        assert!(notes.contains("192.0.2.9:8060: not an object"), "{notes}");
+        assert!(notes.contains("192.0.2.9:8070: no health flag"), "{notes}");
+        assert!(notes.contains("metrics: not Prometheus text") && notes.contains("models: not a JSON object"), "{notes}");
+        let only_bad = r#"{"upstreams": {"http://192.0.2.9:8060": null}}"#;
+        assert!(build(&spec(), &mut engines, only_bad, None, None).unwrap_err().contains("no usable upstreams"));
+        let many: Vec<String> = (0..300).map(|i| format!("\"http://192.0.2.1:{}\": {{\"healthy\": true}}", 1000 + i)).collect();
+        let huge = format!("{{\"upstreams\": {{{}}}}}", many.join(","));
+        assert!(build(&spec(), &mut engines, &huge, None, None).unwrap_err().contains("at most 256"));
+    }
+
+    #[test]
+    fn upstreams_sharing_a_host_port_keep_separate_histories_and_router_counters() {
+        let mut engines = HashMap::new();
+        let tel = r#"{"upstreams": {
+            "http://192.0.2.5:8000/a": {"healthy": true, "models": ["a"], "requests": 1, "completion_tokens": 10},
+            "http://192.0.2.5:8000/b": {"healthy": true, "models": ["b"], "requests": 1, "completion_tokens": 20}}}"#;
+        let engine = "vllm:generation_tokens_total{spark_upstream=\"192.0.2.5:8000\"} 999\n";
+        let (router, counters) = build(&spec(), &mut engines, tel, Some(engine), None).unwrap();
+        let keys: Vec<&str> = counters.iter().map(|c| c.endpoint.as_str()).collect();
+        assert_eq!(keys, ["http://192.0.2.5:8000/a", "http://192.0.2.5:8000/b"]);
+        let generated: Vec<Option<f64>> = counters.iter().map(|c| c.generated_total).collect();
+        assert_eq!(generated, [Some(10.0), Some(20.0)], "not the ambiguous engine counter twice");
+        assert!(router.notes.iter().any(|n| n.contains("share a host:port")));
+    }
+
+    #[test]
+    fn a_down_upstream_contributes_no_cached_live_rate() {
+        let mut engines = HashMap::new();
+        let tel = r#"{"upstreams": {"http://198.51.100.4:8060":
+            {"healthy": false, "requests": 5, "models": ["qwen4-35b-a3b"]}}}"#;
+        let (router, counters) = build(&spec(), &mut engines, tel, Some(&metrics(10, 0)), Some(CATALOG)).unwrap();
+        assert!(router.upstreams[0].state == UpstreamState::Down);
+        assert_eq!(counters[0].native_tps, None, "the router's cached 41.5 is not live");
+        assert_eq!(counters[0].generated_total, Some(10.0));
     }
 
     #[test]
@@ -571,6 +672,7 @@ mod tests {
         let stdin = std::fs::read_to_string(dir.path().join("log.stdin")).unwrap();
         assert!(!args.contains("s3cret-key"), "key leaked onto curl's command line: {args}");
         assert!(args.contains("@-") && args.contains("--max-redirs"), "{args}");
+        assert_eq!(args.lines().next(), Some("--disable"), "~/.curlrc is ignored only when --disable comes first");
         assert_eq!(stdin, "Authorization: Bearer s3cret-key\n");
     }
 }

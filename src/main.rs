@@ -292,19 +292,19 @@ fn main() -> ExitCode {
             let words = match collect::shell_split(spec) {
                 Ok(w) => w,
                 Err(e) => {
-                    eprintln!("ccc: invalid --llm '{spec}': {e}");
+                    eprintln!("ccc: invalid --llm value: {e}");
                     return ExitCode::from(2);
                 }
             };
             let (label, words) = split_label(&words);
             if words.is_empty() || words.len() > 2 {
-                eprintln!("ccc: invalid --llm '{spec}': expected '[LABEL=]URL [KEYFILE]'");
+                eprintln!("ccc: invalid --llm value: expected '[LABEL=]URL [KEYFILE]'");
                 return ExitCode::from(2);
             }
             let url = match llm::normalize_url(&words[0]) {
                 Ok(url) => url,
                 Err(e) => {
-                    eprintln!("ccc: invalid --llm '{spec}': {e}");
+                    eprintln!("ccc: invalid --llm value: {e}");
                     return ExitCode::from(2);
                 }
             };

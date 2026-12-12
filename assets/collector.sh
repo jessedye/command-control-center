@@ -337,7 +337,11 @@ import glob
 import math
 import os
 import re
+import socket
+import stat
+import struct
 import subprocess
+import time
 import urllib.request
 
 MAX = 4 * 1024 * 1024
@@ -446,19 +450,65 @@ def model_from_args(args, harness):
             raw = option(args, ("--model",))
     return tidy_model(raw) if raw is not None else None
 
-def owned_api_key(pid, path):
+def listener_is_ours(host, port):
+    # A key goes only to a port this user owns: every listening socket that could take a connection
+    # to host:port (that address, or a wildcard on the port) must belong to us. The kernel records
+    # each socket's owner, so this holds even if the server that named the key file failed to bind
+    # and another user took the port. A container's published port belongs to its proxy: no key.
+    try:
+        want = socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host)
+    except (OSError, ValueError):
+        return False
+    if len(want) == 16 and want[:12] == b"\0" * 10 + b"\xff\xff":
+        want = want[12:]
+    uid = os.geteuid()
+    candidates = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = open(path).read().splitlines()[1:]
+        except (OSError, IOError):
+            continue
+        for row in rows:
+            f = row.split()
+            if len(f) < 8 or f[3] != "0A":
+                continue
+            try:
+                addr_hex, port_hex = f[1].split(":")
+                if int(port_hex, 16) != port:
+                    continue
+                addr = b"".join(struct.pack("=I", int(addr_hex[i:i + 8], 16)) for i in range(0, len(addr_hex), 8))
+                owner = int(f[7])
+            except (ValueError, struct.error):
+                return False
+            if len(addr) == 16 and addr[:12] == b"\0" * 10 + b"\xff\xff":
+                addr = addr[12:]
+            if addr == want or not addr.strip(b"\0"):
+                candidates += 1
+                if owner != uid:
+                    return False
+    return candidates > 0
+
+def owned_api_key(pid, path, host, port):
     # The key a server was started with (--api-key-file), read the way Basalt reads it: first line,
-    # trimmed. Only when that process AND the file belong to this user, so another local user cannot
-    # start a look-alike naming one of our files and receive its first line on a port they own.
-    # The key is sent to that listener alone and never printed.
+    # trimmed. Only when that process, the file and the listening port all belong to this user, so
+    # another local user can neither start a look-alike naming one of our files nor take the port
+    # and receive its first line. A relative path is the server's own, resolved from its working
+    # directory. The key is sent to that listener alone and never printed.
     try:
         uid = os.geteuid()
-        if os.stat("/proc/%d" % pid).st_uid != uid:
+        if os.stat("/proc/%d" % pid).st_uid != uid or not listener_is_ours(host, port):
             return None
-        with open(path, "rb") as f:
-            if os.fstat(f.fileno()).st_uid != uid:
+        if not os.path.isabs(path):
+            path = os.path.join("/proc/%d/cwd" % pid, path)
+        # Non-blocking, and regular files only: a FIFO swapped in must not stall the collector.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != uid or not stat.S_ISREG(st.st_mode):
                 return None
-            head = f.read(8192)
+            head = os.read(fd, 8192)
+        finally:
+            os.close(fd)
         key = head.decode("utf-8").splitlines()[0].strip()
     except (OSError, IOError, UnicodeDecodeError, IndexError):
         return None
@@ -466,7 +516,42 @@ def owned_api_key(pid, path):
         return None
     return key
 
-LABEL = re.compile(r'model_name="((?:[^"\\]|\\.)*)"')
+# The exact label key: `backup_model_name="..."` must not match.
+LABEL = re.compile(r'[{,]\s*model_name="((?:[^"\\]|\\.)*)"')
+
+def sample_value(line, start):
+    # A sample's value follows its name and {labels}; an optional timestamp may follow the value.
+    rest = line[start:]
+    if rest.startswith("{"):
+        quoted = escaped = False
+        for i, c in enumerate(rest):
+            if escaped:
+                escaped = False
+            elif quoted:
+                if c == "\\":
+                    escaped = True
+                elif c == '"':
+                    quoted = False
+            elif c == '"':
+                quoted = True
+            elif c == "}":
+                rest = rest[i + 1:]
+                break
+        else:
+            return None
+    fields = rest.split()
+    if not fields:
+        return None
+    try:
+        value = float(fields[0])
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect is an error: the key must reach the verified listener and nothing else.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 def model_label(line):
     m = LABEL.search(line)
@@ -563,19 +648,30 @@ def add(metrics, key, value):
 def scrape(server):
     harness, endpoint, host, pid, port, model, keyfile = server
     url_host = "[%s]" % host if ":" in host else host
-    headers = {"Accept": "text/plain"}
-    key = owned_api_key(pid, keyfile) if keyfile else None
+    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers={"Accept": "text/plain"})
+    key = owned_api_key(pid, keyfile, host, port) if keyfile else None
     if key:
-        headers["Authorization"] = "Bearer " + key
-    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers=headers)
+        request.add_unredirected_header("Authorization", "Bearer " + key)
     metrics = {}
     models = []
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        # The socket timeout bounds each read; the deadline bounds a listener that trickles bytes.
+        deadline = time.time() + 1.5
         with opener.open(request, timeout=0.75) as response:
-            body = response.read(MAX + 1)
-            if len(body) > MAX:
-                raise ValueError("metrics too large")
+            read = getattr(response, "read1", response.read)
+            parts, size = [], 0
+            while True:
+                if time.time() > deadline:
+                    raise ValueError("metrics too slow")
+                part = read(65536)
+                if not part:
+                    break
+                size += len(part)
+                if size > MAX:
+                    raise ValueError("metrics too large")
+                parts.append(part)
+            body = b"".join(parts)
         for line in body.decode("utf-8", "replace").splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -583,11 +679,8 @@ def scrape(server):
             if not ends:
                 continue
             name = line[:min(ends)]
-            try:
-                value = float(line.split()[-1])
-            except (ValueError, IndexError):
-                continue
-            if not math.isfinite(value):
+            value = sample_value(line, min(ends))
+            if value is None:
                 continue
             counted = False
             if name in GENERATED:

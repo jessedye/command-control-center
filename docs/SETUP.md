@@ -319,13 +319,19 @@ if your policy demands.)
 - `ccc` sends NO data anywhere except the ssh destinations and LLM router URLs you name.
   There is no telemetry.
 - Inference servers that protect `/metrics` with `--api-key-file` (Basalt) are scraped with
-  that key only when the server process and the key file belong to the user ccc runs as on
-  that box (any local user could otherwise start a look-alike naming one of your files and
-  receive its first line). The key goes to that listener alone and never enters the frame.
+  that key only when the server process, the key file AND every listening socket that could
+  take the connection belong to the user ccc runs as on that box. Otherwise another local user
+  could start a look-alike naming one of your files, or take the port, and receive its first
+  line. The socket owner comes from the kernel's tables (`/proc/net/tcp{,6}`), so a container's
+  published port, owned by its proxy, gets no key. The key file is read without blocking and
+  only if it is a regular file; a relative path is resolved from the server's own working
+  directory. The key goes to that listener alone: redirects are refused, and it never enters
+  the frame.
 - An LLM router key is read from its KEYFILE at each poll and handed to `curl` on stdin
-  (`--header @-`), never on a command line where `ps` would show it. Redirects are not
-  followed, so the key cannot be forwarded to another host; URLs with embedded credentials
-  are refused.
+  (`--header @-`), never on a command line where `ps` would show it. curl starts with
+  `--disable`, so a `~/.curlrc` cannot add options such as a trace that would log the header.
+  Redirects are not followed, so the key cannot be forwarded to another host; URLs with
+  embedded credentials are refused, and error messages never echo them.
 
 ## 9. Dependencies: checking and installing
 

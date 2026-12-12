@@ -137,6 +137,7 @@ fn llm_router_flag_validates_and_opens_its_tab() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("key file"), "{}", String::from_utf8_lossy(&out.stderr));
     let out = ccc().args(["--llm", "spark=https://user:pw@llm.example", "--once"]).output().expect("run");
     assert_eq!(out.status.code(), Some(2), "credentials in a URL are refused");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("pw@"), "and never echoed: {}", String::from_utf8_lossy(&out.stderr));
 
     // An unreachable router still gets its tab, opened by default, with the failure on it.
     let out = ccc()

@@ -335,6 +335,8 @@ INFERENCE=$(python3 - 2>/dev/null <<'PY'
 import concurrent.futures
 import glob
 import math
+import os
+import re
 import subprocess
 import urllib.request
 
@@ -347,6 +349,7 @@ GENERATED = {
     "ollama_generated_tokens_total", "ollama:generation_tokens_total",
     "ollama:eval_count_total", "llamacpp:tokens_predicted_total",
     "llamacpp:tokens_predicted", "lmdeploy:generation_tokens_total",
+    "basalt_generation_tokens_total",
 }
 PROMPT = {
     "vllm:prompt_tokens_total", "vllm:prompt_tokens",
@@ -355,17 +358,18 @@ PROMPT = {
     "nv_trt_llm_prompt_tokens_total", "ollama_prompt_tokens_total",
     "ollama:prompt_tokens_total", "ollama:prompt_eval_count_total",
     "llamacpp:prompt_tokens_total", "lmdeploy:prompt_tokens_total",
+    "basalt_prompt_tokens_total",
 }
 ACTIVE = {
     "vllm:num_requests_running", "sglang:num_running_reqs",
     "tgi_batch_current_size", "ollama_active_requests",
     "ollama:num_requests_running", "llamacpp:requests_processing",
-    "lmdeploy:num_requests_running",
+    "lmdeploy:num_requests_running", "basalt_requests_running",
 }
 QUEUED = {
     "vllm:num_requests_waiting", "sglang:num_queue_reqs", "tgi_queue_size",
     "ollama_pending_requests", "llamacpp:requests_deferred",
-    "lmdeploy:num_requests_waiting",
+    "lmdeploy:num_requests_waiting", "basalt_requests_waiting",
 }
 
 def executable(args, name):
@@ -399,7 +403,76 @@ def identify(args):
         return "llama.cpp", 8080
     if executable(lower, "lmdeploy") and any(lower[i:i+2] == ["serve", "api_server"] for i in range(len(lower)-1)):
         return "LMDeploy", 23333
+    # Basalt's HTTP front end (python -m serve.server --engine-bin .../basalt); its engine child
+    # (basalt --serve) listens on nothing and is deliberately not matched.
+    if "serve.server" in lower and has("basalt"):
+        return "Basalt", 8080
     return None
+
+def tidy_model(raw):
+    raw = (raw or "").strip()
+    name = raw
+    if raw[:1] in ("/", ".", "~"):
+        name = raw.rstrip("/").rsplit("/", 1)[-1]
+        for ext in (".gguf", ".basalt", ".safetensors", ".bin"):
+            if name.endswith(ext):
+                name = name[:-len(ext)]
+                break
+    if not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    return name[:128]
+
+def model_from_args(args, harness):
+    def after(word):
+        for i, a in enumerate(args):
+            if a.rsplit("/", 1)[-1] == word and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                return args[i + 1]
+        return None
+    raw = option(args, ("--served-model-name", "--alias", "--model-name"))
+    if raw is None:
+        if harness == "vLLM":
+            raw = after("serve") or option(args, ("--model",))
+        elif harness == "llama.cpp":
+            raw = option(args, ("-m", "--model", "-hf", "--hf-repo"))
+        elif harness == "SGLang":
+            raw = option(args, ("--model-path", "--model"))
+        elif harness == "TGI":
+            raw = option(args, ("--model-id",))
+        elif harness == "TensorRT-LLM":
+            raw = after("trtllm-serve") or option(args, ("--model",))
+        elif harness == "LMDeploy":
+            raw = after("api_server")
+        else:
+            raw = option(args, ("--model",))
+    return tidy_model(raw) if raw is not None else None
+
+def owned_api_key(pid, path):
+    # The key a server was started with (--api-key-file), read the way Basalt reads it: first line,
+    # trimmed. Only when that process AND the file belong to this user, so another local user cannot
+    # start a look-alike naming one of our files and receive its first line on a port they own.
+    # The key is sent to that listener alone and never printed.
+    try:
+        uid = os.geteuid()
+        if os.stat("/proc/%d" % pid).st_uid != uid:
+            return None
+        with open(path, "rb") as f:
+            if os.fstat(f.fileno()).st_uid != uid:
+                return None
+            head = f.read(8192)
+        key = head.decode("utf-8").splitlines()[0].strip()
+    except (OSError, IOError, UnicodeDecodeError, IndexError):
+        return None
+    if not key or len(key) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in key):
+        return None
+    return key
+
+LABEL = re.compile(r'model_name="((?:[^"\\]|\\.)*)"')
+
+def model_label(line):
+    m = LABEL.search(line)
+    if not m:
+        return None
+    return tidy_model(re.sub(r"\\(.)", lambda e: "\n" if e.group(1) == "n" else e.group(1), m.group(1)))
 
 def discover():
     found = {}
@@ -429,8 +502,9 @@ def discover():
         endpoint = ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
         key = harness + "|" + endpoint
         if key not in found:
-            found[key] = (harness, endpoint, host, int(path.split("/")[2]), port)
-    return sorted(found.values())
+            found[key] = (harness, endpoint, host, int(path.split("/")[2]), port,
+                          model_from_args(args, harness), option(args, ("--api-key-file",)) or None)
+    return sorted(found.values(), key=lambda s: (s[1], s[0]))
 
 def resolve_container_ports(servers):
     containerized = False
@@ -465,7 +539,7 @@ def resolve_container_ports(servers):
                 continue
             by_pid[int(fields[0])] = fields[1:]
         resolved = []
-        for harness, endpoint, host, pid, port in servers:
+        for harness, endpoint, host, pid, port, model, keyfile in servers:
             for mapping in by_pid.get(pid, []):
                 prefix = "%d/tcp=" % port
                 if not mapping.startswith(prefix):
@@ -479,7 +553,7 @@ def resolve_container_ports(servers):
                 if mapped_port.isdigit():
                     host, port = mapped_host, int(mapped_port)
                     endpoint = ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
-            resolved.append((harness, endpoint, host, pid, port))
+            resolved.append((harness, endpoint, host, pid, port, model, keyfile))
         return resolved
     return servers
 
@@ -487,10 +561,15 @@ def add(metrics, key, value):
     metrics[key] = metrics.get(key, 0.0) + max(0.0, value)
 
 def scrape(server):
-    harness, endpoint, host, pid, port = server
+    harness, endpoint, host, pid, port, model, keyfile = server
     url_host = "[%s]" % host if ":" in host else host
-    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers={"Accept": "text/plain"})
+    headers = {"Accept": "text/plain"}
+    key = owned_api_key(pid, keyfile) if keyfile else None
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers=headers)
     metrics = {}
+    models = []
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(request, timeout=0.75) as response:
@@ -510,33 +589,49 @@ def scrape(server):
                 continue
             if not math.isfinite(value):
                 continue
+            counted = False
             if name in GENERATED:
                 add(metrics, "generated", value)
+                counted = True
             if name in PROMPT:
                 add(metrics, "prompt", value)
+                counted = True
             if name in ACTIVE:
                 add(metrics, "active", value)
+                counted = True
             if name in QUEUED:
                 add(metrics, "queued", value)
+                counted = True
             if name == "sglang:gen_throughput":
                 metrics["native"] = max(0.0, value)
+            if name == "basalt_decode_tokens_per_second":
+                add(metrics, "native", value)
             if name == "nv_trt_llm_runtime_metrics":
                 if 'metric_type="num_requests_running"' in line:
                     add(metrics, "active", value)
+                    counted = True
                 elif 'metric_type="num_requests_waiting"' in line:
                     add(metrics, "queued", value)
+                    counted = True
+            if counted:
+                label = model_label(line)
+                if label and label not in models:
+                    models.append(label)
     except Exception:
         pass
-    return harness, endpoint, pid, metrics
+    if models:
+        model = ", ".join(models)
+    return harness, endpoint, pid, metrics, model
 
 def esc(value):
     return str(value).replace("%", "%25").replace("|", "%7C").replace("\r", "").replace("\n", "")
 
 servers = resolve_container_ports(discover())
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(servers) or 1)) as pool:
-    for harness, endpoint, pid, metrics in pool.map(scrape, servers):
+    for harness, endpoint, pid, metrics, model in pool.map(scrape, servers):
         fields = [metrics.get(k, -1) for k in ("active", "queued", "prompt", "generated", "native")]
-        print("inference=%s|%s|%d|%s" % (esc(harness), esc(endpoint), pid, "|".join("%.6f" % v for v in fields)))
+        print("inference=%s|%s|%d|%s|%s" % (esc(harness), esc(endpoint), pid,
+                                             "|".join("%.6f" % v for v in fields), esc(model or "")))
 PY
 )
 fi

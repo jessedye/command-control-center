@@ -22,7 +22,8 @@
 //! net=<iface>|<rx_bytes_cumulative>|<tx_bytes_cumulative>   # deltas computed receiver-side
 //! gpu=nvidia|<name>|<vram_used_mib|-1>|<vram_total_mib|-1>|<util_pct>|<temp_c|-1>
 //! The -1 sentinels mark "driver reports N/A" (integrated GPUs with unified memory).
-//! inference=<harness>|<endpoint>|<pid>|<active|-1>|<queued|-1>|<prompt_total|-1>|<generated_total|-1>|<native_tok_s|-1>
+//! inference=<harness>|<endpoint>|<pid>|<active|-1>|<queued|-1>|<prompt_total|-1>|<generated_total|-1>|<native_tok_s|-1>[|<model>]
+//! The trailing model field is optional (empty = unknown); 8-field rows still parse.
 //! proc=<pid>|<comm>|<user>|<cpu_pct>|<mem_pct>|<rss_kb>|<elapsed_s>|<cmd...>
 //! end
 //! ```
@@ -245,14 +246,17 @@ pub fn parse(text: &str) -> Result<Frame, String> {
             }
             "inference" => {
                 let f: Vec<&str> = val.split('|').collect();
-                if f.len() != 8 {
-                    return Err(format!("inference row needs 8 fields, got {}: {val}", f.len()));
+                if f.len() != 8 && f.len() != 9 {
+                    return Err(format!("inference row needs 8 or 9 fields, got {}: {val}", f.len()));
                 }
+                let model = f.get(8).map(|m| sanitize(&unhex(m.trim()))).filter(|m| !m.is_empty());
                 inference.push(InferenceCounter {
                     harness: sanitize(&unhex(f[0].trim())),
                     endpoint: sanitize(&unhex(f[1].trim())),
                     connect_host: String::new(),
                     pid: num_u64("inference", f[2])?.min(u32::MAX as u64) as u32,
+                    model,
+                    api_key_file: None,
                     active: opt_vram("inference", f[3])?,
                     queued: opt_vram("inference", f[4])?,
                     prompt_total: opt_vram("inference", f[5])?,
@@ -491,6 +495,19 @@ end
         assert_eq!(f.inference[0].prompt_total, Some(500.0));
         assert_eq!(f.inference[0].generated_total, Some(150.0));
         assert_eq!(f.inference[0].native_tps, None);
+        assert_eq!(f.inference[0].model, None, "an 8-field row (no model) still parses");
+    }
+
+    #[test]
+    fn inference_row_carries_an_escaped_model() {
+        let f = parse("CCC/1\ninference=Basalt|10.100.0.204:8060|7|1|0|500|150|42.5|qwen4%7Cmoe, b\nend\n").unwrap();
+        assert_eq!(f.inference[0].harness, "Basalt");
+        assert_eq!(f.inference[0].model.as_deref(), Some("qwen4|moe, b"));
+        assert_eq!(f.inference[0].native_tps, Some(42.5));
+        assert_eq!(f.inference[0].api_key_file, None, "a key path never crosses the wire");
+        let empty = parse("CCC/1\ninference=vLLM|127.0.0.1:8000|1|-1|-1|-1|-1|-1|\nend\n").unwrap();
+        assert_eq!(empty.inference[0].model, None, "an empty model field means unknown");
+        assert!(parse("CCC/1\ninference=vLLM|127.0.0.1:8000|1|-1|-1|-1|-1|-1|m|extra\nend\n").is_err());
     }
 
     #[test]

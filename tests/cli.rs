@@ -125,3 +125,26 @@ fn station_flags_replace_config_stations() {
     assert!(text.contains("visible"), "CLI station label missing: {text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn llm_router_flag_validates_and_opens_its_tab() {
+    // A router URL must be http(s), and a named key file must exist: both fail before the UI.
+    let out = ccc().args(["--llm", "spark=ftp://llm.example", "--once"]).output().expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("http://"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = ccc().args(["--llm", "spark=https://llm.example /nonexistent-ccc/key", "--once"]).output().expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("key file"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = ccc().args(["--llm", "spark=https://user:pw@llm.example", "--once"]).output().expect("run");
+    assert_eq!(out.status.code(), Some(2), "credentials in a URL are refused");
+
+    // An unreachable router still gets its tab, opened by default, with the failure on it.
+    let out = ccc()
+        .args(["--llm", "spark=http://127.0.0.1:9", "--once", "--width", "120", "--height", "30", "--no-color"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "exit {}\nstderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("[ 3 LLM:spark ]"), "the router tab is focused: {text}");
+    assert!(text.contains("llm router: telemetry:"), "the failure is shown, not a blank tab: {text}");
+}

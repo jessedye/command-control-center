@@ -7,7 +7,7 @@
 //! status lamps, `>>  WARN ... <<` chevrons, footer with station/uptime/load/clock/alerts.
 
 use crate::format;
-use crate::snapshot::{KubeNode, KubePod, KubePvc, Station};
+use crate::snapshot::{InferenceSession, KubeNode, KubePod, KubePvc, LlmRouter, Station, UpstreamState};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
@@ -208,6 +208,8 @@ pub struct UiStation<'a> {
     pub err: Option<String>,
     /// Proxmox cluster view on PVE slots; None on host/k8s slots.
     pub pve: Option<&'a crate::snapshot::PveCluster>,
+    /// LLM router view on LLM slots (`llm` config line); None elsewhere.
+    pub llm: Option<&'a crate::snapshot::LlmRouter>,
     pub kube: Option<&'a [KubeNode]>,
     /// Container usage rows and PVC claims from the same fleet poll (empty when unavailable).
     pub kube_pods: &'a [KubePod],
@@ -291,6 +293,13 @@ fn header_rows(view: &View) -> Vec<Row> {
                 )
             })
         })
+        .or_else(|| {
+            cur.and_then(|s| s.llm).map(|r| {
+                let serving = r.upstreams.iter().filter(|u| u.state == UpstreamState::Serving).count();
+                let convs = r.conversations.map(|c| format!(" · {c:.0} CONVERSATIONS")).unwrap_or_default();
+                format!("LLM ROUTER · {serving}/{} UPSTREAMS SERVING{convs}", r.upstreams.len())
+            })
+        })
         .unwrap_or_else(|| "NO TELEMETRY".to_string());
     // Review fix #6: a station with an active error keeps showing last-known data (useful —
     // disk/ps readouts stay valid for minutes) but is stamped ⚠ STALE + sample age so a dead
@@ -363,6 +372,8 @@ fn header_rows(view: &View) -> Vec<Row> {
                                 St::Dim,
                             ),
                         ]
+                    } else if let Some(r) = cur.and_then(|s| s.llm) {
+                        vec![seg("llm router", St::Dim), seg(" · ", St::Rule), seg(trunc_cell(&r.url, 40), St::Dim)]
                     } else {
                         vec![seg("station offline".to_string(), St::Warn)]
                     }
@@ -409,6 +420,8 @@ fn header_rows(view: &View) -> Vec<Row> {
                 let mem = crate::snapshot::pct_of(used, total);
                 vec![("CPU", cpu_avg), ("MEM", mem)]
             }
+            // A router has no CPU or memory of its own to gauge: no rails rather than four zeros.
+            (None, None) if s.llm.is_some() => Vec::new(),
             (None, None) => host_rails.clone(),
         };
         // Full bars at >= 40 columns; pure numbers under 40 (bar+brackets+label need ~21
@@ -442,6 +455,14 @@ fn header_rows(view: &View) -> Vec<Row> {
             append_right_aligned(
                 &mut rows[0],
                 &[seg(format!("PVE {online}/{}", c.nodes.len()), St::Ident)],
+                w,
+            );
+        }
+        if let Some(r) = s.llm {
+            let serving = r.upstreams.iter().filter(|u| u.state == UpstreamState::Serving).count();
+            append_right_aligned(
+                &mut rows[0],
+                &[seg(format!("UPSTREAMS {serving}/{}", r.upstreams.len()), St::Ident)],
                 w,
             );
         }
@@ -694,26 +715,60 @@ fn inference_panel(h: &Station, max_rows: usize) -> Vec<Row> {
         return Vec::new();
     }
     let number = |value: Option<f64>| value.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
+    let mw = model_width(h.inference.iter().map(|s| s.model.as_deref()));
     let mut rows = vec![
         vec![
             seg("AI SESSIONS ", St::Head),
             seg(format!("· {} listener{}", h.inference.len(), if h.inference.len() == 1 { "" } else { "s" }), St::Dim),
             seg(format!("  ({RATE_LEGEND}, listener-wide)"), St::Dim),
         ],
-        vec![seg(format!("{:<14} {:<23} {:>7} {:>6} {:>6} {}", "HARNESS", "ENDPOINT", "PID", "ACTIVE", "QUEUED", rate_header()), St::Dim)],
+        vec![seg(
+            format!("{:<14} {}{:<23} {:>7} {:>6} {:>6} {}", "HARNESS", model_head(mw), "ENDPOINT", "PID", "ACTIVE", "QUEUED", rate_header()),
+            St::Dim,
+        )],
     ];
     for session in h.inference.iter().take(max_rows) {
-        let mut row = vec![
-            seg(format!("{:<14} ", trunc_cell(&session.harness, 14)), St::Normal),
+        let mut row = vec![seg(format!("{:<14} ", trunc_cell(&session.harness, 14)), St::Normal)];
+        row.extend(model_cell(session.model.as_deref(), mw));
+        row.extend([
             seg(format!("{:<23} ", trunc_cell(&session.endpoint, 23)), St::Dim),
             seg(format!("{:>7} ", session.pid), St::Dim),
             seg(format!("{:>6} ", number(session.active)), St::Normal),
             seg(format!("{:>6} ", number(session.queued)), St::Normal),
-        ];
+        ]);
         row.extend(rate_cells(rate_values(session), [true; RATE_COLUMNS], 1.0));
         rows.push(row);
     }
     rows
+}
+
+/// Width of a MODEL column that fits the longest known name (5..=28 cells), or 0 when no listener
+/// reports one, so a station without model names keeps its old layout.
+fn model_width<'a>(models: impl Iterator<Item = Option<&'a str>>) -> usize {
+    models.flatten().map(visible_width).max().map_or(0, |w| w.clamp(5, 28))
+}
+
+fn model_head(width: usize) -> String {
+    if width == 0 { String::new() } else { format!("{:<width$} ", "MODEL") }
+}
+
+fn model_cell(model: Option<&str>, width: usize) -> Option<Seg> {
+    (width > 0).then(|| {
+        let text = trunc_cell(model.unwrap_or("—"), width);
+        let pad = width.saturating_sub(visible_width(&text));
+        seg(format!("{text}{} ", " ".repeat(pad)), St::Normal)
+    })
+}
+
+/// Distinct models across a station's listeners, joined for one cell.
+fn station_models(sessions: &[InferenceSession]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in sessions.iter().filter_map(|s| s.model.as_deref()).flat_map(|m| m.split(", ")) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Token-rate columns shared by the station panel and the overview table: input now and over 5 min,
@@ -903,7 +958,20 @@ fn fleet_chips(view: &View, with_disk: bool) -> Vec<Row> {
                         ),
                     )
                 }
-                None => (St::Dim, "awaiting first sample…".to_string()),
+                None => match s.llm {
+                    Some(r) => {
+                        let serving = r.upstreams.iter().filter(|u| u.state == UpstreamState::Serving).count();
+                        let down = r.upstreams.iter().any(|u| u.state == UpstreamState::Down);
+                        let (out, known) = sum_rates(r.upstreams.iter().map(|u| &u.session));
+                        let convs = r.conversations.map(|c| format!(" · {c:.0} conversations")).unwrap_or_default();
+                        let rate = if known[2] { format!("{:.1}", out[2].unwrap_or(0.0)) } else { "—".into() };
+                        (
+                            if down { St::Crit } else { St::Ok },
+                            format!("{serving}/{} upstreams serving{convs} · out {rate} tok/s", r.upstreams.len()),
+                        )
+                    }
+                    None => (St::Dim, "awaiting first sample…".to_string()),
+                },
             },
         };
         // No [o]/[X] lamp here (owner, 2026-10-11): the tab strip and tail already carry
@@ -935,18 +1003,48 @@ fn inference_overview(view: &View) -> Vec<Row> {
         })
     });
     let active_title = if active_known { format!("{active:.0}") } else { "—".into() };
+    // LLM routers tie back here: the conversations a router has pinned to a box show on the
+    // station watching that box. The router's own token rates are the same tokens the station
+    // already counts, so they stay on the router tab and out of TOTAL.
+    let routers: Vec<(String, &LlmRouter)> =
+        view.stations.iter().filter_map(|s| s.llm.map(|r| (s.title(), r))).collect();
+    let convs_of = |label: &str| -> Option<f64> {
+        routers
+            .iter()
+            .flat_map(|(_, r)| r.upstreams.iter())
+            .filter(|u| u.node_label.as_deref() == Some(label))
+            .filter_map(|u| u.conversations)
+            .fold(None, |sum, c| Some(sum.unwrap_or(0.0) + c))
+    };
+    let router_note: String = routers
+        .iter()
+        .map(|(tab, r)| match r.conversations {
+            Some(c) => format!(" · {tab} {c:.0} conversations"),
+            None => format!(" · {tab}"),
+        })
+        .collect();
+    let models: Vec<Option<String>> = stations.iter().map(|(_, host)| station_models(&host.inference)).collect();
+    let mw = model_width(models.iter().map(|m| m.as_deref()));
+    let convs_head = if routers.is_empty() { String::new() } else { format!("{:>6} ", "CONVS") };
     let mut rows = vec![
         vec![
             seg("AI INFERENCE ", St::Head),
             seg(format!(
-                "· {active_title} active session{} · {listeners} listener{} · {RATE_LEGEND}",
+                "· {active_title} active session{} · {listeners} listener{}{router_note} · {RATE_LEGEND}",
                 if active == 1.0 { "" } else { "s" },
                 if listeners == 1 { "" } else { "s" }
             ), St::Dim),
         ],
-        vec![seg(format!("{:<14} {:<9} {:>7} {:>7} {}", "STATION", "LISTENERS", "ACTIVE", "QUEUED", rate_header()), St::Dim)],
+        vec![seg(
+            format!("{:<14} {}{:<9} {:>7} {:>7} {convs_head}{}", "STATION", model_head(mw), "LISTENERS", "ACTIVE", "QUEUED", rate_header()),
+            St::Dim,
+        )],
     ];
-    for (label, host) in &stations {
+    let convs_cell = |value: Option<f64>| -> Option<Seg> {
+        (!routers.is_empty()).then(|| seg(format!("{:>6} ", value.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into())), St::Normal))
+    };
+    let mut convs_total: Option<f64> = None;
+    for ((label, host), model) in stations.iter().zip(&models) {
         let gauge = |active: bool| host.inference.iter().fold((0.0, false), |(sum, known), session| {
             let value = if active { session.active } else { session.queued };
             (sum + value.unwrap_or(0.0), known || value.is_some())
@@ -955,12 +1053,18 @@ fn inference_overview(view: &View) -> Vec<Row> {
         let (queued, queued_known) = gauge(false);
         let integer = |value: f64, known: bool| if known { format!("{value:.0}") } else { "—".into() };
         let (sums, known) = sum_rates(host.inference.iter());
-        let mut row = vec![
-            seg(format!("{:<14} ", trunc_cell(&label, 14)), St::Ident),
+        let convs = convs_of(label);
+        if let Some(c) = convs {
+            convs_total = Some(convs_total.unwrap_or(0.0) + c);
+        }
+        let mut row = vec![seg(format!("{:<14} ", trunc_cell(label, 14)), St::Ident)];
+        row.extend(model_cell(model.as_deref(), mw));
+        row.extend([
             seg(format!("{:<9} ", host.inference.len()), St::Dim),
             seg(format!("{:>7} ", integer(active, active_known)), St::Normal),
             seg(format!("{:>7} ", integer(queued, queued_known)), St::Normal),
-        ];
+        ]);
+        row.extend(convs_cell(convs));
         row.extend(rate_cells(sums, known, 1.0));
         rows.push(row);
     }
@@ -970,13 +1074,17 @@ fn inference_overview(view: &View) -> Vec<Row> {
             (sum + session.queued.unwrap_or(0.0), known || session.queued.is_some())
         })
     });
-    let summary_row = |label: &str, listeners: String, active: String, queued: String, show: [bool; RATE_COLUMNS], scale: f64| {
-        let mut row = vec![
-            seg(format!("{label:<14} "), St::Ident),
+    let summary_row = |label: &str, listeners: String, active: String, queued: String, convs: Option<f64>, show: [bool; RATE_COLUMNS], scale: f64| {
+        let mut row = vec![seg(format!("{label:<14} "), St::Ident)];
+        if mw > 0 {
+            row.push(seg(" ".repeat(mw + 1), St::Dim));
+        }
+        row.extend([
             seg(format!("{listeners:<9} "), St::Dim),
             seg(format!("{active:>7} "), St::Normal),
             seg(format!("{queued:>7} "), St::Normal),
-        ];
+        ]);
+        row.extend(convs_cell(convs));
         row.extend(rate_cells(sums, show, scale));
         row
     };
@@ -990,6 +1098,7 @@ fn inference_overview(view: &View) -> Vec<Row> {
         listeners.to_string(),
         if active_known { format!("{active:.0}") } else { "—".into() },
         if queued_known { format!("{queued:.0}") } else { "—".into() },
+        convs_total,
         total_show,
         1.0,
     ));
@@ -1002,10 +1111,114 @@ fn inference_overview(view: &View) -> Vec<Row> {
         "—".into(),
         "—".into(),
         "—".into(),
+        None,
         per_session_show,
         if active > 0.0 { active } else { 1.0 },
     ));
     rows
+}
+
+/// LLM router panel, focused LLM slot only: every upstream behind the router with the box it runs
+/// on (named after the station watching that address), the model, its state, the conversations
+/// the router has pinned to it, and the same token-rate columns as a station's AI SESSIONS.
+fn llm_table(view: &View) -> Vec<Row> {
+    let Some(router) = view.stations.get(view.focus).and_then(|s| s.llm) else {
+        return Vec::new();
+    };
+    let count = |state: UpstreamState| router.upstreams.iter().filter(|u| u.state == state).count();
+    let mut title = format!("· {} serving", count(UpstreamState::Serving));
+    for (state, word) in [(UpstreamState::Standby, "standby"), (UpstreamState::Down, "DOWN")] {
+        if count(state) > 0 {
+            title.push_str(&format!(" · {} {word}", count(state)));
+        }
+    }
+    if let Some(c) = router.conversations {
+        title.push_str(&format!(" · {c:.0} conversations"));
+    }
+    if let Some(m) = &router.default_model {
+        title.push_str(&format!(" · default {m}"));
+    }
+    if !router.routing.is_empty() {
+        let routed: Vec<String> = router.routing.iter().map(|(why, n)| format!("{why} {n}")).collect();
+        title.push_str(&format!(" · routed {}", routed.join(" ")));
+    }
+    let mw = model_width(router.upstreams.iter().map(|u| u.session.model.as_deref()));
+    let number = |value: Option<f64>| value.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
+    let mut rows = vec![
+        vec![seg("LLM ROUTER ", St::Head), seg(title, St::Dim), seg(format!("  ({RATE_LEGEND})"), St::Dim)],
+        vec![seg(
+            format!(
+                "{:<14} {}{:<9} {:<17} {:<7} {:>5} {:>6} {:>6} {}",
+                "NODE", model_head(mw), "HARNESS", "UPSTREAM", "STATE", "CONVS", "ACTIVE", "QUEUED", rate_header()
+            ),
+            St::Dim,
+        )],
+    ];
+    let cap = if view.verbose { usize::MAX } else { 12 };
+    for u in router.upstreams.iter().take(cap) {
+        let (state, state_st) = match u.state {
+            UpstreamState::Serving => ("serving", St::Ok),
+            UpstreamState::Standby => ("standby", St::Dim),
+            UpstreamState::Down => ("DOWN", St::Crit),
+        };
+        let mut row = vec![seg(format!("{:<14} ", trunc_cell(u.node_label.as_deref().unwrap_or(&u.node), 14)), St::Ident)];
+        row.extend(model_cell(u.session.model.as_deref(), mw));
+        row.extend([
+            seg(format!("{:<9} ", trunc_cell(&u.session.harness, 9)), St::Normal),
+            seg(format!("{:<17} ", trunc_cell(&u.session.endpoint, 17)), St::Dim),
+            seg(format!("{state:<7} "), state_st),
+            seg(format!("{:>5} ", number(u.conversations)), St::Normal),
+            seg(format!("{:>6} ", number(u.session.active)), St::Normal),
+            seg(format!("{:>6} ", number(u.session.queued)), St::Normal),
+        ]);
+        row.extend(rate_cells(rate_values(&u.session), [true; RATE_COLUMNS], 1.0));
+        if u.state == UpstreamState::Standby {
+            // A resting replica: present for the inventory, dimmed so live rows stand out.
+            for cell in row.iter_mut() {
+                cell.s = St::Dim;
+            }
+        }
+        rows.push(row);
+    }
+    // Like the overview TOTAL: rates add across upstreams; MIN/MAX of different upstreams were
+    // not simultaneous, so they stay out. Standby replicas add nothing.
+    let live: Vec<&InferenceSession> =
+        router.upstreams.iter().filter(|u| u.state != UpstreamState::Standby).map(|u| &u.session).collect();
+    let (sums, mut known) = sum_rates(live.iter().copied());
+    known[7] = false;
+    known[8] = false;
+    let gauge = |get: fn(&InferenceSession) -> Option<f64>| {
+        live.iter().filter_map(|s| get(s)).fold(None, |sum: Option<f64>, v| Some(sum.unwrap_or(0.0) + v))
+    };
+    let mut total = vec![seg(format!("{:<14} ", "TOTAL"), St::Ident)];
+    if mw > 0 {
+        total.push(seg(" ".repeat(mw + 1), St::Dim));
+    }
+    total.extend([
+        seg(format!("{:<9} {:<17} {:<7} ", "", format!("{} upstreams", router.upstreams.len()), ""), St::Dim),
+        seg(format!("{:>5} ", number(router.conversations)), St::Normal),
+        seg(format!("{:>6} ", number(gauge(|s| s.active))), St::Normal),
+        seg(format!("{:>6} ", number(gauge(|s| s.queued))), St::Normal),
+    ]);
+    total.extend(rate_cells(sums, known, 1.0));
+    rows.push(total);
+    for note in &router.notes {
+        rows.push(vec![seg(format!("note: {}", trunc_cell(note, 100)), St::Warn)]);
+    }
+    rows
+}
+
+/// A router upstream that served traffic and now fails health is an outage; standby is not.
+fn llm_alerts(view: &View) -> Vec<(St, String)> {
+    let mut out = Vec::new();
+    for s in &view.stations {
+        let Some(router) = s.llm else { continue };
+        for u in router.upstreams.iter().filter(|u| u.state == UpstreamState::Down) {
+            let model = u.session.model.as_deref().unwrap_or("?");
+            out.push((St::Crit, format!("{} UPSTREAM {} DOWN ({})", s.title(), u.session.endpoint, trunc_cell(model, 28))));
+        }
+    }
+    out
 }
 
 /// Proxmox cluster panel: hypervisor nodes, guest VM/CT inventory, storage usage and the
@@ -1455,6 +1668,7 @@ pub fn alert_lines(view: &View) -> Vec<Row> {
     }
     // Proxmox alarms share the crit-first sort below; one source list feeds lines AND count.
     alerts.extend(pve_alerts(view, view.warn));
+    alerts.extend(llm_alerts(view));
     alerts.sort_by_key(|(s, _)| match s { St::Crit => 0, St::Warn => 1, _ => 2 });
     let mut rows = Vec::new();
     for (st, msg) in alerts.iter().take(2) {
@@ -1488,6 +1702,7 @@ pub fn alert_count(view: &View) -> usize {
         }
     }
     n += pve_alerts(view, view.warn).len();
+    n += llm_alerts(view).len();
     n
 }
 
@@ -1594,6 +1809,9 @@ pub fn build_rows(view: &View) -> Vec<Row> {
     }
     for (i, r) in pve_table(view).into_iter().enumerate() {
         out.push((if i == 0 { P_STRUCT } else { P_KUBE_ROW }, i == 0, r));
+    }
+    for (i, r) in llm_table(view).into_iter().enumerate() {
+        out.push((if i < 2 { P_STRUCT } else { P_KUBE_ROW }, i < 2, r));
     }
     match (station, focus.err.as_deref()) {
         (Some(stn), err) => {
@@ -1813,7 +2031,7 @@ mod fleet_render_tests {
                 label: "K8S:test".into(),
                 host: None,
                 err: None,
-                pve: None,
+                pve: None, llm: None,
                 kube: Some(nodes),
                 kube_pods: pods,
                 kube_pvcs: pvcs,
@@ -1917,7 +2135,7 @@ mod fleet_render_tests {
         let host = Station {
             inference: vec![
                 InferenceSession {
-                    harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), pid: 42,
+                    harness: "vLLM".into(), endpoint: "127.0.0.1:8000".into(), model: None, pid: 42,
                     active: Some(3.0), queued: Some(2.0),
                     prompt_tps: Some(120.4), prompt_5m_tps: Some(200.0),
                     output_tps: Some(76.8), output_1m_tps: Some(61.5), output_5m_tps: Some(44.4),
@@ -1925,7 +2143,7 @@ mod fleet_render_tests {
                     output_min_tps: Some(10.0), output_max_tps: Some(90.0),
                 },
                 InferenceSession {
-                    harness: "Ollama".into(), endpoint: "127.0.0.1:11434".into(), pid: 84,
+                    harness: "Ollama".into(), endpoint: "127.0.0.1:11434".into(), model: None, pid: 84,
                     active: None, queued: None, prompt_tps: None, prompt_5m_tps: None, output_tps: None,
                     output_1m_tps: None, output_5m_tps: None, output_15m_tps: None, output_avg_tps: None,
                     output_min_tps: None, output_max_tps: None,
@@ -1935,7 +2153,7 @@ mod fleet_render_tests {
         };
         let mut view = view_with_fleet(140, &[], &[], &[]);
         view.stations = vec![UiStation {
-            label: "gpu".into(), host: Some(&host), err: None, pve: None, kube: None,
+            label: "gpu".into(), host: Some(&host), err: None, pve: None, llm: None, kube: None,
             kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0,
         }];
         let text = to_plain(&build_rows(&view)).join("\n");
@@ -1956,11 +2174,11 @@ mod fleet_render_tests {
         view.width = 170;
         view.stations = vec![
             UiStation {
-                label: OVERVIEW_LABEL.into(), host: None, err: None, pve: None, kube: None,
+                label: OVERVIEW_LABEL.into(), host: None, err: None, pve: None, llm: None, kube: None,
                 kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0,
             },
             UiStation {
-                label: "DGX1".into(), host: Some(&host), err: None, pve: None, kube: None,
+                label: "DGX1".into(), host: Some(&host), err: None, pve: None, llm: None, kube: None,
                 kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0,
             },
         ];
@@ -1982,6 +2200,121 @@ mod fleet_render_tests {
         assert_eq!(tail(per_session), ["40.1", "—", "25.6", "—", "—", "—", "—", "—", "—"], "{per_session}");
     }
 
+    fn ui<'a>(label: &str, host: Option<&'a Station>, llm: Option<&'a LlmRouter>) -> UiStation<'a> {
+        UiStation {
+            label: label.into(), host, err: None, pve: None, llm, kube: None,
+            kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0,
+        }
+    }
+
+    fn listener(harness: &str, endpoint: &str, model: Option<&str>, out: f64) -> InferenceSession {
+        InferenceSession {
+            harness: harness.into(), endpoint: endpoint.into(), model: model.map(str::to_string),
+            active: Some(1.0), queued: Some(0.0), output_tps: Some(out), output_min_tps: Some(out / 2.0),
+            output_max_tps: Some(out * 2.0), ..Default::default()
+        }
+    }
+
+    fn router() -> LlmRouter {
+        use crate::snapshot::LlmUpstream;
+        let up = |node: &str, label: Option<&str>, model: &str, harness: &str, state, convs: f64, out: f64| LlmUpstream {
+            url: format!("http://{node}:8060"),
+            node: node.into(),
+            node_label: label.map(str::to_string),
+            models: vec![model.into()],
+            state,
+            conversations: Some(convs),
+            session: listener(harness, &format!("{node}:8060"), Some(model), out),
+        };
+        LlmRouter {
+            url: "https://llm.example".into(),
+            conversations: Some(68.0),
+            routing: vec![("new".into(), 1908), ("sticky".into(), 1096)],
+            default_model: Some("swift".into()),
+            upstreams: vec![
+                up("192.0.2.9", None, "lost-model", "vLLM", UpstreamState::Down, 0.0, 0.0),
+                up("192.0.2.3", Some("DGX1"), "swift", "vLLM", UpstreamState::Serving, 46.0, 60.0),
+                up("192.0.2.4", Some("DGX2"), "qwen4-35b-a3b", "Basalt", UpstreamState::Serving, 22.0, 40.0),
+                up("192.0.2.4", Some("DGX2"), "swift-uncensored", "—", UpstreamState::Standby, 0.0, 0.0),
+            ],
+            notes: vec!["models: HTTP 404".into()],
+        }
+    }
+
+    #[test]
+    fn model_names_show_on_the_station_panel_and_the_overview() {
+        let dgx2 = Station { inference: vec![listener("Basalt", "198.51.100.4:8060", Some("qwen4-35b-a3b"), 40.0)], ..host_station() };
+        let mut view = view_with_fleet(170, &[], &[], &[]);
+        view.stations = vec![ui("DGX2", Some(&dgx2), None)];
+        let text = to_plain(&build_rows(&view)).join("\n");
+        let header = text.lines().find(|l| l.starts_with("HARNESS")).unwrap();
+        assert!(header.contains("MODEL"), "{header}");
+        let row = text.lines().find(|l| l.starts_with("Basalt")).unwrap();
+        assert!(row.contains("qwen4-35b-a3b") && row.contains("198.51.100.4:8060") && row.contains("40.0"), "{row}");
+
+        // a station whose listeners report no model keeps the old, narrower layout
+        let plain = Station { inference: vec![listener("Ollama", "127.0.0.1:11434", None, 5.0)], ..host_station() };
+        view.stations = vec![ui("box", Some(&plain), None)];
+        let text = to_plain(&build_rows(&view)).join("\n");
+        assert!(!text.lines().find(|l| l.starts_with("HARNESS")).unwrap().contains("MODEL"));
+    }
+
+    #[test]
+    fn overview_ties_router_conversations_back_to_stations() {
+        let dgx1 = Station { inference: vec![listener("vLLM", "127.0.0.1:8070", Some("swift-1m"), 60.0)], ..host_station() };
+        let dgx2 = Station { inference: vec![listener("Basalt", "198.51.100.4:8060", Some("qwen4-35b-a3b"), 40.0)], ..host_station() };
+        let r = router();
+        let mut view = view_with_fleet(200, &[], &[], &[]);
+        view.summary = crate::config::SummaryMode::Overview;
+        view.height = 60;
+        view.stations = vec![ui(OVERVIEW_LABEL, None, None), ui("DGX1", Some(&dgx1), None), ui("DGX2", Some(&dgx2), None), ui("LLM:spark", None, Some(&r))];
+        let text = to_plain(&build_rows(&view)).join("\n");
+        assert!(text.contains("LLM:spark 68 conversations"), "{text}");
+        let header = text.lines().find(|l| l.starts_with("STATION") && l.contains("LISTENERS")).unwrap();
+        assert!(header.contains("MODEL") && header.contains("CONVS"), "{header}");
+        let cells = |label: &str| -> Vec<String> {
+            let line = text.lines().find(|l| l.starts_with(label) && l.contains("tok") == false && l.contains('.')).unwrap();
+            line.split_whitespace().map(String::from).collect()
+        };
+        // STATION MODEL LISTENERS ACTIVE QUEUED CONVS then the nine rates
+        assert_eq!(cells("DGX1")[..6], ["DGX1", "swift-1m", "1", "1", "0", "46"]);
+        assert_eq!(cells("DGX2")[..6], ["DGX2", "qwen4-35b-a3b", "1", "1", "0", "22"]);
+        // TOTAL sums the station rows' conversations; the router's own rates are NOT added again
+        let total = text.lines().find(|l| l.starts_with("TOTAL")).unwrap();
+        let t: Vec<&str> = total.split_whitespace().collect();
+        assert_eq!(t[..5], ["TOTAL", "2", "2", "0", "68"], "{total}");
+        assert_eq!(t[7], "100.0", "OUT 5S total is the stations' 60 + 40: {total}");
+        // the router's overview chip says what it is instead of "awaiting first sample"
+        let chip = text.lines().find(|l| l.contains("LLM:spark") && l.contains("upstreams serving")).unwrap();
+        assert!(chip.contains("2/4 upstreams serving · 68 conversations · out 100.0 tok/s"), "{chip}");
+    }
+
+    #[test]
+    fn llm_tab_lists_upstreams_by_station_with_states_and_alerts() {
+        let r = router();
+        let mut view = view_with_fleet(210, &[], &[], &[]);
+        view.height = 50;
+        view.stations = vec![ui("fedora", None, None), ui("LLM:spark", None, Some(&r))];
+        view.focus = 1;
+        let text = to_plain(&build_rows(&view)).join("\n");
+        assert!(text.contains("LLM ROUTER · 2 serving · 1 standby · 1 DOWN · 68 conversations · default swift · routed new 1908 sticky 1096"), "{text}");
+        assert!(text.contains("LLM ROUTER · 2/4 UPSTREAMS SERVING · 68 CONVERSATIONS"), "header meta: {text}");
+        let row = |needle: &str| text.lines().find(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("no {needle} row: {text}"));
+        let dgx1: Vec<&str> = row("DGX1").split_whitespace().collect();
+        assert_eq!(dgx1[..7], ["DGX1", "swift", "vLLM", "192.0.2.3:8060", "serving", "46", "1"]);
+        // an upstream on an address no station watches keeps its address
+        assert!(row("192.0.2.9").contains("DOWN"));
+        assert!(text.lines().any(|l| l.starts_with("DGX2") && l.contains("standby")));
+        let total: Vec<&str> = row("TOTAL").split_whitespace().collect();
+        assert_eq!(total[..6], ["TOTAL", "4", "upstreams", "68", "3", "0"], "standby adds nothing: {total:?}");
+        assert!(text.contains("note: models: HTTP 404"));
+        assert!(text.contains("ALERT  LLM:spark UPSTREAM 192.0.2.9:8060 DOWN (lost-model)"), "{text}");
+        assert_eq!(alert_count(&view), 1);
+        // the router panel stays on its own tab
+        view.focus = 0;
+        assert!(!to_plain(&build_rows(&view)).join("\n").contains("LLM ROUTER ·"));
+    }
+
     #[test]
     fn fleet_panels_stay_on_the_fleet_tab() {
         // Owner screenshot 2026-10-11: the `fedora` tab rendered FLEET NODE / TOP PODS / PVC
@@ -1998,7 +2331,7 @@ mod fleet_render_tests {
                     label: "fedora".into(),
                     host: Some(&host),
                     err: None,
-                    pve: None,
+                    pve: None, llm: None,
                     kube: None,
                     kube_pods: &[],
                     kube_pvcs: &[],
@@ -2011,7 +2344,7 @@ mod fleet_render_tests {
                     label: "K8S:homelab".into(),
                     host: None,
                     err: None,
-                    pve: None,
+                    pve: None, llm: None,
                     kube: Some(&nodes),
                     kube_pods: &pods,
                     kube_pvcs: &pvcs,
@@ -2059,9 +2392,9 @@ mod fleet_render_tests {
             epoch: 0,
             spin: '*',
             stations: vec![
-                UiStation { label: "overview".into(), host: None, err: None, pve: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
-                UiStation { label: "alpha".into(), host: Some(&alpha), err: None, pve: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
-                UiStation { label: "beta".into(), host: Some(&beta), err: None, pve: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
+                UiStation { label: "overview".into(), host: None, err: None, pve: None, llm: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
+                UiStation { label: "alpha".into(), host: Some(&alpha), err: None, pve: None, llm: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
+                UiStation { label: "beta".into(), host: Some(&beta), err: None, pve: None, llm: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
             ],
             focus,
             summary,
@@ -2116,7 +2449,7 @@ mod fleet_render_tests {
                 label: "PVE:lab".into(),
                 host: None,
                 err: None,
-                pve: Some(&c),
+                pve: Some(&c), llm: None,
                 kube: None,
                 kube_pods: &[],
                 kube_pvcs: &[],
@@ -2174,8 +2507,8 @@ mod fleet_render_tests {
             epoch: 0,
             spin: '*',
             stations: vec![
-                UiStation { label: "fedora".into(), host: Some(&host), err: None, pve: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
-                UiStation { label: "PVE:lab".into(), host: None, err: None, pve: Some(&c), kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
+                UiStation { label: "fedora".into(), host: Some(&host), err: None, pve: None, llm: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
+                UiStation { label: "PVE:lab".into(), host: None, err: None, pve: Some(&c), llm: None, kube: None, kube_pods: &[], kube_pvcs: &[], kube_note: None, hist_cpu: Vec::new(), hist_mem: Vec::new(), sample_ts: 0 },
             ],
             focus,
             summary: crate::config::SummaryMode::All,

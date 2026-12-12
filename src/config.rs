@@ -11,6 +11,7 @@
 //! ssh       rack4  -p 2222 admin@10.0.0.4
 //! k8s       default  homelab          # kubecontext, shown as tab K8S:homelab
 //! proxmox   lab     root@192.0.2.241   # seed node; tab PVE:lab (alias: pve)
+//! llm       spark   https://llm.example  ~/.config/spark/api-key   # LLM router; tab LLM:spark
 //! pass      ~/.config/ccc/pve.pass    # sshpass password FILE (mode 600), applies fleet-wide
 //! discover  true                      # expand each proxmox cluster into per-node SSH stations
 //! interval  3
@@ -53,6 +54,8 @@ pub struct FileConfig {
     /// Proxmox clusters: (tab label, ssh tokens including destination, host) in file order.
     /// Repeatable — unlike k8s, several hypervisor fleets can share one ccc session.
     pub pves: Vec<(String, Vec<String>, String)>,
+    /// LLM routers: (label, base URL, optional key FILE, tilde-expanded) in file order.
+    pub llms: Vec<(String, String, Option<String>)>,
     /// sshpass password FILE (tilde-expanded) shared by all ssh/proxmox stations.
     pub pass_file: Option<String>,
     /// Milliseconds between a station's sample and its single throttle-retry
@@ -265,13 +268,37 @@ pub fn parse(text: &str) -> Result<FileConfig, Vec<String>> {
                     Err(e) => errs.push(bad(line_no, format!("invalid proxmox spec: {e}"))),
                 }
             }
+            "llm" => {
+                // LABEL URL [KEYFILE]: a spark-shim style router. Repeatable.
+                if args.len() < 2 || args.len() > 3 {
+                    errs.push(bad(line_no, "'llm' takes LABEL URL [KEYFILE], e.g. 'llm spark https://llm.example ~/.config/spark/api-key'".into()));
+                    continue;
+                }
+                let label = args[0].clone();
+                if let Err(e) = valid_label(&label) {
+                    errs.push(bad(line_no, e));
+                    continue;
+                }
+                let url = match crate::llm::normalize_url(&args[1]) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        errs.push(bad(line_no, e));
+                        continue;
+                    }
+                };
+                if cfg.llms.iter().any(|(l, _, _)| *l == label) {
+                    errs.push(bad(line_no, format!("duplicate llm label '{label}'")));
+                    continue;
+                }
+                cfg.llms.push((label, url, args.get(2).map(|f| expand_tilde(f))));
+            }
             _ if SETTINGS.contains(&dir) => {
                 if let Err(e) = apply_setting(&mut cfg, dir, args, line_no) {
                     errs.push(e);
                 }
             }
             _ => errs.push(bad(line_no, format!(
-                "unknown directive '{dir}' (expected: local, ssh, k8s, proxmox, {})",
+                "unknown directive '{dir}' (expected: local, ssh, k8s, proxmox, llm, {})",
                 SETTINGS.join(", ")
             ))),
         }
@@ -618,6 +645,18 @@ mod tests {
         // A proxmox tab named like an existing ssh station would hijack focus resolution.
         let e = parse("ssh node3 box.example\npve node3 10.0.0.3\n").unwrap_err();
         assert!(e.iter().any(|m| m.contains("duplicate station label 'node3'")), "{e:?}");
+    }
+
+    #[test]
+    fn llm_router_lines_parse_and_validate() {
+        let cfg = parse("llm spark https://llm.example/ ~/keys/spark  # router\nllm lab http://192.0.2.3:8080\n").unwrap();
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(cfg.llms[0], ("spark".into(), "https://llm.example".into(), Some(format!("{home}/keys/spark"))));
+        assert_eq!(cfg.llms[1], ("lab".into(), "http://192.0.2.3:8080".into(), None));
+        assert!(parse("llm spark\n").unwrap_err()[0].contains("LABEL URL [KEYFILE]"));
+        assert!(parse("llm spark llm.example\n").unwrap_err()[0].contains("http://"));
+        assert!(parse("llm spark https://user:pw@llm.example\n").unwrap_err()[0].contains("credentials"));
+        assert!(parse("llm a https://x.example\nllm a https://y.example\n").unwrap_err()[0].contains("duplicate llm label"));
     }
 
     #[test]

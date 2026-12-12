@@ -35,6 +35,7 @@ tools are used by specific features, so each is required only when that feature 
 | `ssh` | remote stations (`-H`) and Proxmox seeds (`-P`) | openssh-clients / openssh-client |
 | `sshpass` | password auth (`--pass FILE` or config `pass`) | sshpass (EPEL on RHEL) / sshpass |
 | `kubectl` | the Kubernetes tab (`--k8s`, config `k8s`) | kubernetes-client / snap install kubectl --classic |
+| `curl` | LLM router tabs (`--llm`, config `llm`), which are usually HTTPS | curl / curl |
 
 At startup ccc checks every tool the launch will actually exec — a local-only run asks for
 nothing. For each missing tool on an interactive terminal it offers to install it through your
@@ -65,10 +66,11 @@ cat > ~/.config/ccc/ccc.conf <<'CONF'
 local fedora                  # your machine
 ssh   rack4   -p 2222 admin@10.0.0.4
 k8s   default homelab         # kube context, tab reads K8S:homelab
+llm   spark https://llm.example ~/.config/spark/api-key   # LLM router, tab LLM:spark
 focus fedora
 CONF
 
-ccc                           # tabs along the top: fedora · rack4 · K8S:homelab
+ccc                           # tabs along the top: fedora · rack4 · K8S:homelab · LLM:spark
 ```
 
 Ready-to-copy annotated configs for common setups live in
@@ -85,6 +87,7 @@ ccc --config ~/ccc/prod.conf  # multiple profiles, launched by name
 ccc --interval 1              # sampling period in seconds (minimum 0.25)
 ccc -H 'lab=-p 2222 10.0.0.7' # add a remote station; label first, then ssh args + host
 ccc --k8s staging-ctx         # ad-hoc fleet — opens focused on it, no TAB needed
+ccc --llm 'spark=https://llm.example ~/.config/spark/api-key'   # an LLM router's upstreams
 ccc --focus K8S               # start on the tab matching a name/prefix/number
 ccc --warn 70 --crit 90       # gauge thresholds (percent)
 ccc --top 20                  # process rows per station
@@ -113,9 +116,10 @@ knobs, troubleshooting — is in the [setup guide](docs/SETUP.md).
 
 - **Overview** (tab 1) — the consolidated fleet board: one row per station with cpu / mem /
   nvram / load / disk / current AI output tokens/sec, colored by threshold, plus PVE cluster rows showing hypervisors
-  online and guests running. An aligned AI INFERENCE table adds active sessions, listeners,
+  online and guests running. An aligned AI INFERENCE table adds each station's MODEL, active sessions, listeners,
   queued requests, fleet totals, per-active-session live rates, and the token-rate columns
-  below per station. Station tabs then show *only* their own detail panels.
+  below per station. With an LLM router configured, a CONVS column shows the conversations the
+  router has pinned to each station's box. Station tabs then show *only* their own detail panels.
   Configure placement with `summary overview|all|off` in the config file.
 - **Right rail** — fleet-wide CPU / MEM / NVRAM / DISK bars, color-banded against
   `--warn` / `--crit`.
@@ -127,11 +131,18 @@ knobs, troubleshooting — is in the [setup guide](docs/SETUP.md).
   plus unified-memory usage as the sum of CUDA process allocations over host RAM.
 - **AI SESSIONS** — every discovered inference-server listener on the station, with active
   and queued requests plus token rates over time. Auto-detects **vLLM, SGLang, Hugging
-  Face TGI, TensorRT-LLM/Triton, Ollama, llama.cpp (`llama-server`), and LMDeploy**, including
+  Face TGI, TensorRT-LLM/Triton, Ollama, llama.cpp (`llama-server`), LMDeploy, and Basalt**, including
   custom `--port`/`--host` arguments and multiple listeners. Containerized servers are followed
-  through their published Docker/Podman ports. Rates come from each listener's loopback
+  through their published Docker/Podman ports. A MODEL column names what each listener serves:
+  the server's own `model_name` label, else its command line (`--served-model-name`, `--alias`,
+  `--model`, …). Rates come from each listener's loopback
   `/metrics` counters over a rolling five-second window (or its native throughput gauge
   when counters are unavailable). Brief scrape failures do not immediately reset the rate.
+  A server started with `--api-key-file` (Basalt protects `/metrics`) is scraped with that key,
+  read on the box only when the server process and the key file both belong to the SSH user;
+  the key goes to that listener alone and never into the frame. Basalt's token counters move
+  only when a request finishes, so its `OUT 5S` is its live decode gauge and its `IN 5S` stays
+  `—` (it exports no live input rate); its longer columns still average the counters.
   These are listener-wide totals, not separate client-request
   sessions. The first sample and harnesses that do not export a metric show `—`, never a fake
   zero. Remote discovery uses `python3`'s standard library when present; no package, agent,
@@ -150,9 +161,21 @@ knobs, troubleshooting — is in the [setup guide](docs/SETUP.md).
   falling) restarts the windows but keeps `OUT AVG`, `MIN` and `MAX`. On the Overview, `TOTAL`
   sums the rates across stations but leaves `MIN`/`MAX` blank (different listeners' extremes
   were not simultaneous), and `PER SESSION` divides only the live five-second rates by the
-  sessions active now. The station panel needs about 132 columns to show every rate column.
+  sessions active now. The station panel needs about 132 columns to show every rate column,
+  plus the MODEL column's width when listeners report a model.
   `MIN`/`MAX` trust only sample intervals up to 10 s (a longer one could hide idle time), so with
   `--interval` of about 10 s or more they stay `—`.
+- **LLM router** (`llm LABEL URL [KEYFILE]`, tab `LLM:LABEL`) — a spark-shim style router,
+  polled through its own read-only endpoints
+  (`/v1/spark/telemetry`, `/metrics`, `/v1/spark/models`). One row per upstream: the box it runs
+  on, named after the ccc station watching that address (`DGX2`), its model, harness, state
+  (serving · standby · DOWN), the conversations the router has pinned to it, and the same
+  token-rate columns, computed from each engine's own counters as the router re-exports them.
+  A stopped standby replica is dimmed, not alarmed; an upstream that served traffic and now
+  fails health raises an alert. The router refreshes its copy of engine metrics every few
+  seconds, so this tab's rates move in those steps and leave `MIN`/`MAX` to the station tabs,
+  which read each engine directly. The key is read from KEYFILE at each poll and handed to
+  `curl` on stdin, never on a command line; redirects are not followed.
 - **NET** — true interval deltas (bytes/sec) per interface, with link speed where known.
 - **DISK** — real mounts with fstype, usage bar, free/total.
 - **TOP PROCS** — union of the top processes by CPU *and* by memory, so a big idle

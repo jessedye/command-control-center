@@ -83,10 +83,13 @@ pub struct NetRow {
 }
 
 /// One inference-server listener. Token rates are listener-wide, not per client request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct InferenceSession {
     pub harness: String,
     pub endpoint: String,
+    /// Model(s) the listener serves: the server's own `model_name` label when its metrics carry
+    /// one, else the name on its command line (`--served-model-name`, `--alias`, `--model`, …).
+    pub model: Option<String>,
     pub pid: u32,
     pub active: Option<f64>,
     pub queued: Option<f64>,
@@ -150,6 +153,45 @@ pub fn pct_of(used: u64, total: u64) -> f64 {
     } else {
         100.0 * used as f64 / total as f64
     }
+}
+
+/// Where an LLM router upstream stands. A stopped standby replica is the normal resting state of
+/// a model-swap router, so only an upstream that served traffic and now fails health is DOWN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamState {
+    Serving,
+    Standby,
+    Down,
+}
+
+/// One upstream (one inference server on one box) behind an LLM router such as spark-shim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmUpstream {
+    /// The router's key for it, e.g. `http://10.100.0.204:8060`.
+    pub url: String,
+    /// LAN address of the box it runs on as the router reports it, else the upstream's own host.
+    pub node: String,
+    /// The ccc station watching that box (matched by address), so the row reads `DGX2`.
+    pub node_label: Option<String>,
+    pub models: Vec<String>,
+    pub state: UpstreamState,
+    /// Conversations the router has pinned to this upstream (sticky sessions), when reported.
+    pub conversations: Option<f64>,
+    /// Requests and token rates, computed by the same rolling windows as a station listener.
+    pub session: InferenceSession,
+}
+
+/// One poll of an LLM router (`llm` config line): its upstreams and routing counters.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LlmRouter {
+    pub url: String,
+    pub conversations: Option<f64>,
+    /// Placement decisions by reason (`new`, `sticky`, `slot_wait`), cumulative.
+    pub routing: Vec<(String, u64)>,
+    pub default_model: Option<String>,
+    pub upstreams: Vec<LlmUpstream>,
+    /// Optional parts that failed (models catalog, /metrics), shown on the panel.
+    pub notes: Vec<String>,
 }
 
 /// Kubernetes node summary from `kubectl get nodes` + `kubectl top nodes`.

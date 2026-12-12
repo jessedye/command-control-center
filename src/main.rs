@@ -8,6 +8,7 @@ mod format;
 mod gpu;
 mod inference;
 mod kube;
+mod llm;
 mod proto;
 mod pve;
 mod render;
@@ -68,6 +69,13 @@ struct Opts {
     /// Ceph health summary. Given any -H/-P/--k8s, config-file station lines are ignored.
     #[arg(short = 'P', long = "proxmox", value_name = "SPEC")]
     proxmox: Vec<String>,
+
+    /// Watch an LLM router (spark-shim style); repeatable. VALUE is
+    /// "[LABEL=]URL [KEYFILE]": the router's base URL and, when it needs one, a file whose
+    /// first line is its API key (handed to curl on stdin, never on a command line). The tab
+    /// lists every upstream's box, model, conversations and token rates. Needs curl.
+    #[arg(long = "llm", value_name = "SPEC")]
+    llm: Vec<String>,
 
     /// Password file for password-authenticated SSH (passed to `sshpass -f`; contents are
     /// never read into your terminal). Applies to every -H/-P station. Keep the file at
@@ -200,7 +208,7 @@ fn main() -> ExitCode {
     let throttle_ms = file_cfg.throttle_ms.unwrap_or(collect::DEFAULT_THROTTLE_WAIT_MS);
 
     // ---- stations: any CLI station flag replaces the config's station lines entirely ----
-    let cli_stations = !opts.hosts.is_empty() || opts.k8s.is_some() || !opts.proxmox.is_empty();
+    let cli_stations = !opts.hosts.is_empty() || opts.k8s.is_some() || !opts.proxmox.is_empty() || !opts.llm.is_empty();
     let mut remotes: Vec<app::RemoteSpec> = Vec::new();
     if cli_stations {
         for spec in &opts.hosts {
@@ -277,17 +285,61 @@ fn main() -> ExitCode {
         }
     }
 
+    // ---- LLM routers: (label, URL, key file) from --llm or the config's `llm` lines ----
+    let mut router_lines: Vec<(String, String, Option<String>)> = Vec::new();
+    if cli_stations {
+        for spec in &opts.llm {
+            let words = match collect::shell_split(spec) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("ccc: invalid --llm '{spec}': {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (label, words) = split_label(&words);
+            if words.is_empty() || words.len() > 2 {
+                eprintln!("ccc: invalid --llm '{spec}': expected '[LABEL=]URL [KEYFILE]'");
+                return ExitCode::from(2);
+            }
+            let url = match llm::normalize_url(&words[0]) {
+                Ok(url) => url,
+                Err(e) => {
+                    eprintln!("ccc: invalid --llm '{spec}': {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let label = label.filter(|l| !l.is_empty()).unwrap_or_else(|| {
+                let authority = url.split("://").nth(1).unwrap_or(&url).split('/').next().unwrap_or("llm");
+                authority.to_string()
+            });
+            router_lines.push((label, url, words.get(1).map(|f| config::expand_tilde(f))));
+        }
+    } else {
+        router_lines = file_cfg.llms.clone();
+    }
+    for (_, _, key) in &router_lines {
+        if let Some(f) = key {
+            if !std::path::Path::new(f).is_file() {
+                eprintln!("ccc: llm key file '{f}' does not exist (check --llm / config 'llm')");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     // ---- dependency gate (owner request, 2026-10-11): check every external binary this
     // launch will exec BEFORE spending time connecting. On a terminal we offer to install
     // through the detected package manager; piped/--once runs get the install command text.
     // Refusing to start beats a launch whose remote tabs fail at every tick.
     {
         let wants_k8s = opts.k8s.is_some() || (!cli_stations && file_cfg.kube_ctx.is_some());
-        let launch_deps = deps::required_bins(
+        let mut launch_deps = deps::required_bins(
             !remotes.is_empty() || !pves.is_empty(),
             pass_file.is_some(),
             wants_k8s,
         );
+        if !router_lines.is_empty() {
+            launch_deps.push(deps::router_dep());
+        }
         if let Err(unresolved) = deps::check_launch(&launch_deps) {
             eprintln!(
                 "ccc: missing required tool(s): {} — collection would fail on every sample. Install them (see hints above) and re-run.",
@@ -347,6 +399,20 @@ fn main() -> ExitCode {
         tab_names.push(app::fleet_tab_name(&kube, &kube_label));
     }
     tab_names.extend(pves.iter().map(|p| app::pve_tab_name(&p.label)));
+    tab_names.extend(router_lines.iter().map(|(label, _, _)| llm::tab_name(label)));
+
+    // A router upstream names its box by address; the station watching that address lends its
+    // label (`DGX2`), which is what ties the router's rows back to the station tabs. Built after
+    // Proxmox discovery so discovered nodes are matched too.
+    let llms: Vec<llm::LlmSpec> = router_lines
+        .iter()
+        .map(|(label, url, key_file)| llm::LlmSpec {
+            label: label.clone(),
+            url: url.clone(),
+            key_file: key_file.clone(),
+            stations: remotes.iter().map(|r| (llm::station_address(&r.host), r.label.clone())).collect(),
+        })
+        .collect();
 
     // Fleet-summary mode: the dedicated Overview tab (default, owner 2026-10-11) sits at
     // position 1, shifting every tab number by one — so --focus and `focus` config resolve
@@ -356,7 +422,7 @@ fn main() -> ExitCode {
     if summary != config::SummaryMode::Off {
         focus_names.insert(0, app::OVERVIEW_LABEL.to_string());
     }
-    let focus_target = opts.focus.clone().or(if opts.k8s.is_some() || !opts.proxmox.is_empty() {
+    let focus_target = opts.focus.clone().or(if opts.k8s.is_some() || !opts.proxmox.is_empty() || !opts.llm.is_empty() {
         // Launching with --k8s/-P says "I want the fleet": drop straight onto its tab instead
         // of making the operator press TAB every startup. With both kinds, the last fleet
         // (PVE) wins; an explicit --focus overrides this.
@@ -379,6 +445,7 @@ fn main() -> ExitCode {
         kube,
         kube_label,
         pves,
+        llms,
         focus,
         summary,
     };

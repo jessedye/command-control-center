@@ -154,25 +154,37 @@ fn llm_router_flag_validates_and_opens_its_tab() {
 fn no_config_ignores_the_default_config_file() {
     // --no-config must skip the default file entirely: its stations, its settings, and any line
     // this build cannot parse (a newer directive must not lock an older binary out of a flag run).
-    let dir = std::env::temp_dir().join(format!("ccc-noconf-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("ccc")).expect("tmpdir");
-    let conf = dir.join("ccc").join("ccc.conf");
+    // The temp dir is removed when its guard drops, even if an assertion fails.
+    let dir = tempfile::tempdir().expect("tmpdir");
+    std::fs::create_dir_all(dir.path().join("ccc")).expect("ccc dir");
+    let conf = dir.path().join("ccc").join("ccc.conf");
+    // A label no machine is likely to carry, so its absence can only mean the file was skipped.
+    let label = "cfgonly-zq7x";
     let run = |args: &[&str]| {
-        ccc().env("XDG_CONFIG_HOME", &dir).args(args).args(["--once", "--width", "120", "--height", "30", "--no-color"]).output().expect("run")
+        let out = ccc()
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args)
+            .args(["--once", "--width", "120", "--height", "30", "--no-color"])
+            .output()
+            .expect("run");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
 
-    std::fs::write(&conf, "local cfgbox\n").expect("write config");
-    let read = run(&[]);
-    assert!(read.status.success(), "stderr: {}", String::from_utf8_lossy(&read.stderr));
-    assert!(String::from_utf8_lossy(&read.stdout).contains("cfgbox"), "control: the default file is read without the flag");
-    let skipped = run(&["--no-config"]);
-    assert!(skipped.status.success(), "stderr: {}", String::from_utf8_lossy(&skipped.stderr));
-    assert!(!String::from_utf8_lossy(&skipped.stdout).contains("cfgbox"), "--no-config still read the default file");
+    std::fs::write(&conf, format!("local {label}\n")).expect("write config");
+    let (code, frame, err) = run(&[]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(frame.contains(&format!("[2] {label}")), "control: the default file names the station: {frame}");
+    let (code, frame, err) = run(&["--no-config"]);
+    assert_eq!(code, Some(0), "stderr: {err}");
+    // A real frame with one station on it, and that station is not the file's.
+    for probe in ["COMMAND CONTROL", "1 overview", "1 STATION AGGREGATED", "[2] "] {
+        assert!(frame.contains(probe), "--no-config frame missing {probe:?}: {frame}");
+    }
+    assert!(!frame.contains(label), "--no-config still read the default file: {frame}");
 
-    std::fs::write(&conf, "local cfgbox\nfuture-directive 1\n").expect("write config");
-    assert_eq!(run(&[]).status.code(), Some(2), "control: an unknown directive in the default file is fatal");
-    let skipped = run(&["--no-config"]);
-    assert!(skipped.status.success(), "--no-config must not parse the file: {}", String::from_utf8_lossy(&skipped.stderr));
-
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&conf, format!("local {label}\nfuture-directive 1\n")).expect("write config");
+    assert_eq!(run(&[]).0, Some(2), "control: an unknown directive in the default file is fatal");
+    let (code, frame, err) = run(&["--no-config"]);
+    assert_eq!(code, Some(0), "--no-config must not parse the file: {err}");
+    assert!(frame.contains("1 STATION AGGREGATED"), "{frame}");
 }

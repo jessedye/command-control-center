@@ -334,6 +334,7 @@ if command -v python3 >/dev/null 2>&1; then
 INFERENCE=$(python3 - 2>/dev/null <<'PY'
 import concurrent.futures
 import glob
+import http.client
 import math
 import os
 import re
@@ -341,8 +342,7 @@ import socket
 import stat
 import struct
 import subprocess
-import time
-import urllib.request
+import threading
 
 MAX = 4 * 1024 * 1024
 GENERATED = {
@@ -450,19 +450,33 @@ def model_from_args(args, harness):
             raw = option(args, ("--model",))
     return tidy_model(raw) if raw is not None else None
 
-def listener_is_ours(host, port):
-    # A key goes only to a port this user owns: every listening socket that could take a connection
-    # to host:port (that address, or a wildcard on the port) must belong to us. The kernel records
-    # each socket's owner, so this holds even if the server that named the key file failed to bind
-    # and another user took the port. A container's published port belongs to its proxy: no key.
+MAPPED = b"\0" * 10 + b"\xff\xff"
+
+def tcp_endpoint(field):
+    # A /proc/net/tcp{,6} address: hex words, each printed in native byte order, then a hex port.
+    addr_hex, port_hex = field.split(":")
+    addr = b"".join(struct.pack("=I", int(addr_hex[i:i + 8], 16)) for i in range(0, len(addr_hex), 8))
+    if len(addr) == 16 and addr[:12] == MAPPED:
+        addr = addr[12:]
+    return addr, int(port_hex, 16)
+
+def canonical(address):
+    host, port = address[0], address[1]
+    packed = socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host.split("%")[0])
+    if len(packed) == 16 and packed[:12] == MAPPED:
+        packed = packed[12:]
+    return packed, port
+
+def peer_is_ours(sock):
+    # Decided on the open connection, just before any key is written: both ends of a local
+    # connection appear in the kernel's tables, and the server's end (our peer address as its
+    # local one, our address as its remote one) carries the owner of the listener that accepted
+    # it. Off-box, another network namespace or a port someone else owns: no key.
     try:
-        want = socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host)
+        server_end, client_end = canonical(sock.getpeername()), canonical(sock.getsockname())
     except (OSError, ValueError):
         return False
-    if len(want) == 16 and want[:12] == b"\0" * 10 + b"\xff\xff":
-        want = want[12:]
     uid = os.geteuid()
-    candidates = 0
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             rows = open(path).read().splitlines()[1:]
@@ -470,33 +484,24 @@ def listener_is_ours(host, port):
             continue
         for row in rows:
             f = row.split()
-            if len(f) < 8 or f[3] != "0A":
+            if len(f) < 8:
                 continue
             try:
-                addr_hex, port_hex = f[1].split(":")
-                if int(port_hex, 16) != port:
-                    continue
-                addr = b"".join(struct.pack("=I", int(addr_hex[i:i + 8], 16)) for i in range(0, len(addr_hex), 8))
-                owner = int(f[7])
+                if tcp_endpoint(f[1]) == server_end and tcp_endpoint(f[2]) == client_end:
+                    return int(f[7]) == uid
             except (ValueError, struct.error):
-                return False
-            if len(addr) == 16 and addr[:12] == b"\0" * 10 + b"\xff\xff":
-                addr = addr[12:]
-            if addr == want or not addr.strip(b"\0"):
-                candidates += 1
-                if owner != uid:
-                    return False
-    return candidates > 0
+                continue
+    return False
 
-def owned_api_key(pid, path, host, port):
+def owned_api_key(pid, path):
     # The key a server was started with (--api-key-file), read the way Basalt reads it: first line,
-    # trimmed. Only when that process, the file and the listening port all belong to this user, so
-    # another local user can neither start a look-alike naming one of our files nor take the port
-    # and receive its first line. A relative path is the server's own, resolved from its working
-    # directory. The key is sent to that listener alone and never printed.
+    # trimmed. Only when that process and the file belong to this user (and, checked later on the
+    # connection itself, the listener that accepts the scrape), so another local user can neither
+    # start a look-alike naming one of our files nor take the port and receive its first line. A
+    # relative path is the server's own, resolved from its working directory. Never printed.
     try:
         uid = os.geteuid()
-        if os.stat("/proc/%d" % pid).st_uid != uid or not listener_is_ours(host, port):
+        if os.stat("/proc/%d" % pid).st_uid != uid:
             return None
         if not os.path.isabs(path):
             path = os.path.join("/proc/%d/cwd" % pid, path)
@@ -516,12 +521,46 @@ def owned_api_key(pid, path, host, port):
         return None
     return key
 
-# The exact label key: `backup_model_name="..."` must not match.
-LABEL = re.compile(r'[{,]\s*model_name="((?:[^"\\]|\\.)*)"')
+def label_value(line, start, key):
+    # The value of one label in a sample's {...} set, tokenized with quotes and escapes respected,
+    # so neither `backup_model_name` nor a value that contains `model_name="` can stand in for it.
+    rest = line[start:].lstrip()
+    if not rest.startswith("{"):
+        return None
+    i, n = 1, len(rest)
+    while i < n:
+        while i < n and rest[i] in ", \t":
+            i += 1
+        if i >= n or rest[i] == "}":
+            return None
+        eq = rest.find("=", i)
+        if eq < 0:
+            return None
+        name = rest[i:eq].strip()
+        j = eq + 1
+        while j < n and rest[j] in " \t":
+            j += 1
+        if j >= n or rest[j] != '"':
+            return None
+        j += 1
+        value = []
+        while j < n and rest[j] != '"':
+            if rest[j] == "\\" and j + 1 < n:
+                value.append("\n" if rest[j + 1] == "n" else rest[j + 1])
+                j += 2
+            else:
+                value.append(rest[j])
+                j += 1
+        if j >= n:
+            return None
+        if name == key:
+            return "".join(value)
+        i = j + 1
+    return None
 
 def sample_value(line, start):
     # A sample's value follows its name and {labels}; an optional timestamp may follow the value.
-    rest = line[start:]
+    rest = line[start:].lstrip()
     if rest.startswith("{"):
         quoted = escaped = False
         for i, c in enumerate(rest):
@@ -548,16 +587,9 @@ def sample_value(line, start):
         return None
     return value if math.isfinite(value) else None
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    # A redirect is an error: the key must reach the verified listener and nothing else.
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-def model_label(line):
-    m = LABEL.search(line)
-    if not m:
-        return None
-    return tidy_model(re.sub(r"\\(.)", lambda e: "\n" if e.group(1) == "n" else e.group(1), m.group(1)))
+def model_label(line, start):
+    raw = label_value(line, start, "model_name")
+    return tidy_model(raw) if raw is not None else None
 
 def discover():
     found = {}
@@ -606,13 +638,15 @@ def resolve_container_ports(servers):
     template = "{{.State.Pid}} {{range $port, $bindings := .NetworkSettings.Ports}}{{if $bindings}}{{$port}}={{(index $bindings 0).HostIp}}:{{(index $bindings 0).HostPort}},{{end}}{{end}}"
     for runtime in ("docker", "podman"):
         try:
-            ps = subprocess.run([runtime, "ps", "-q"], capture_output=True, text=True, timeout=2)
+            ps = subprocess.run([runtime, "ps", "-q"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, timeout=2)
             if ps.returncode:
                 continue
             ids = ps.stdout.split()
             if not ids:
                 return servers
-            inspected = subprocess.run([runtime, "inspect", "--format", template] + ids, capture_output=True, text=True, timeout=2)
+            inspected = subprocess.run([runtime, "inspect", "--format", template] + ids, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, universal_newlines=True, timeout=2)
             if inspected.returncode:
                 continue
         except (OSError, subprocess.SubprocessError):
@@ -647,31 +681,37 @@ def add(metrics, key, value):
 
 def scrape(server):
     harness, endpoint, host, pid, port, model, keyfile = server
-    url_host = "[%s]" % host if ":" in host else host
-    request = urllib.request.Request("http://%s:%d/metrics" % (url_host, port), headers={"Accept": "text/plain"})
-    key = owned_api_key(pid, keyfile, host, port) if keyfile else None
-    if key:
-        request.add_unredirected_header("Authorization", "Bearer " + key)
+    key = owned_api_key(pid, keyfile) if keyfile else None
     metrics = {}
     models = []
+    # http.client follows no redirects and uses no proxy: the request reaches this listener only.
+    conn = http.client.HTTPConnection(host, port, timeout=0.75)
+    watchdog = None
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        # The socket timeout bounds each read; the deadline bounds a listener that trickles bytes.
-        deadline = time.time() + 1.5
-        with opener.open(request, timeout=0.75) as response:
-            read = getattr(response, "read1", response.read)
-            parts, size = [], 0
-            while True:
-                if time.time() > deadline:
-                    raise ValueError("metrics too slow")
-                part = read(65536)
-                if not part:
-                    break
-                size += len(part)
-                if size > MAX:
-                    raise ValueError("metrics too large")
-                parts.append(part)
-            body = b"".join(parts)
+        conn.connect()
+        sock = conn.sock
+
+        def expire():
+            # One deadline for the whole exchange, headers and chunk framing included: shutting
+            # the socket wakes any read still blocked on a listener that trickles bytes.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(1.5, expire)
+        watchdog.daemon = True
+        watchdog.start()
+        headers = {"Accept": "text/plain"}
+        if key and peer_is_ours(sock):
+            headers["Authorization"] = "Bearer " + key
+        conn.request("GET", "/metrics", headers=headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("HTTP %d" % response.status)
+        body = response.read(MAX + 1)
+        if len(body) > MAX:
+            raise ValueError("metrics too large")
         for line in body.decode("utf-8", "replace").splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -706,12 +746,16 @@ def scrape(server):
                 elif 'metric_type="num_requests_waiting"' in line:
                     add(metrics, "queued", value)
                     counted = True
-            if counted:
-                label = model_label(line)
+            if counted and len(models) < 16:
+                label = model_label(line, min(ends))
                 if label and label not in models:
                     models.append(label)
     except Exception:
         pass
+    finally:
+        if watchdog:
+            watchdog.cancel()
+        conn.close()
     if models:
         model = ", ".join(models)
     return harness, endpoint, pid, metrics, model

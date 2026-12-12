@@ -3,7 +3,7 @@
 use crate::snapshot::InferenceSession;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
@@ -588,11 +588,7 @@ pub fn sample(processes: &[Process]) -> Vec<Counter> {
             .into_iter()
             .map(|mut counter| {
                 scope.spawn(move || {
-                    let port = counter.endpoint.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
-                    let key = match (counter.api_key_file.as_deref(), port) {
-                        (Some(path), Some(port)) => owned_api_key(counter.pid, path, &counter.connect_host, port),
-                        _ => None,
-                    };
+                    let key = counter.api_key_file.as_deref().and_then(|path| owned_api_key(counter.pid, path));
                     if let Ok(body) = fetch_metrics(&counter.connect_host, &counter.endpoint, key.as_deref()) {
                         let metrics = parse_metrics(&body);
                         counter.active = metrics.active;
@@ -613,14 +609,14 @@ pub fn sample(processes: &[Process]) -> Vec<Counter> {
 }
 
 /// The key a server was started with (`--api-key-file`), read the way Basalt reads it: the file's
-/// first line, trimmed. Only when that server process, the file AND every listening socket that
-/// could take the connection belong to the user running ccc: otherwise another local user could
-/// start a look-alike naming one of our files, or take the port, and receive its first line. A
-/// relative path is the server's own, resolved from its working directory.
-fn owned_api_key(pid: u32, path: &str, host: &str, port: u16) -> Option<String> {
+/// first line, trimmed. Only when that server process and the file belong to the user running ccc
+/// (and, checked later on the connection itself, the listener that accepts the scrape): otherwise
+/// another local user could start a look-alike naming one of our files, or take the port, and
+/// receive its first line. A relative path is the server's own, from its working directory.
+fn owned_api_key(pid: u32, path: &str) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
-    if std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != uid || !listener_is_ours(host, port, uid) {
+    if std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != uid {
         return None;
     }
     let path = if path.starts_with('/') { path.to_string() } else { format!("/proc/{pid}/cwd/{path}") };
@@ -645,54 +641,55 @@ pub(crate) fn read_key_file(path: &str, owner: Option<u32>) -> Option<String> {
     api_key_line(&String::from_utf8(head).ok()?)
 }
 
-/// Whether every listening TCP socket that could accept a connection to host:port (that exact
-/// address, or a wildcard on the port) belongs to `uid`, from the kernel's socket tables. A
-/// container's published port belongs to its proxy, so it never qualifies.
-fn listener_is_ours(host: &str, port: u16, uid: u32) -> bool {
+/// Whether the socket that accepted this connection belongs to `uid`. Both ends of a local
+/// connection appear in the kernel's tables, and the server's end (our peer address as its local
+/// one, our address as its remote one) carries the owner of the listener that accepted it. Checked
+/// on the open connection, just before a key is written: off the box, in another network namespace
+/// (a container's published port) or on a port someone else owns, the key is not sent.
+fn peer_is_ours(stream: &TcpStream, uid: u32) -> bool {
+    let (Ok(client), Ok(server)) = (stream.local_addr(), stream.peer_addr()) else { return false };
     let tables = ["/proc/net/tcp", "/proc/net/tcp6"].map(|p| std::fs::read_to_string(p).unwrap_or_default());
-    listener_is_ours_in(&tables, host, port, uid)
+    peer_is_ours_in(&tables, client, server, uid)
 }
 
-fn listener_is_ours_in(tables: &[String], host: &str, port: u16, uid: u32) -> bool {
-    let canonical = |ip: IpAddr| match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    };
-    let Ok(want) = host.parse::<IpAddr>().map(canonical) else { return false };
-    let mut candidates = 0;
+fn peer_is_ours_in(tables: &[String], client: SocketAddr, server: SocketAddr, uid: u32) -> bool {
+    let server_end = Some((canonical_ip(server.ip()), server.port()));
+    let client_end = Some((canonical_ip(client.ip()), client.port()));
     for row in tables.iter().flat_map(|t| t.lines().skip(1)) {
         let f: Vec<&str> = row.split_whitespace().collect();
-        if f.len() < 8 || f[3] != "0A" {
-            continue;
-        }
-        let Some((addr_hex, port_hex)) = f[1].split_once(':') else { return false };
-        if u16::from_str_radix(port_hex, 16).ok() != Some(port) {
-            continue;
-        }
-        // The kernel prints each 32-bit word of the address in native byte order.
-        let words: Option<Vec<[u8; 4]>> = (0..addr_hex.len() / 8)
-            .map(|i| addr_hex.get(i * 8..i * 8 + 8).and_then(|w| u32::from_str_radix(w, 16).ok()).map(u32::to_ne_bytes))
-            .collect();
-        let addr = match words.as_deref() {
-            Some([w]) => IpAddr::from(*w),
-            Some([a, b, c, d]) => {
-                let mut bytes = [0u8; 16];
-                for (i, w) in [a, b, c, d].iter().enumerate() {
-                    bytes[i * 4..i * 4 + 4].copy_from_slice(&w[..]);
-                }
-                IpAddr::from(bytes)
-            }
-            _ => return false,
-        };
-        let addr = canonical(addr);
-        if addr == want || addr.is_unspecified() {
-            candidates += 1;
-            if f[7].parse::<u32>().ok() != Some(uid) {
-                return false;
-            }
+        if f.len() >= 8 && tcp_endpoint(f[1]) == server_end && tcp_endpoint(f[2]) == client_end {
+            return f[7].parse::<u32>().ok() == Some(uid);
         }
     }
-    candidates > 0
+    false
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// A `/proc/net/tcp{,6}` address: hex words, each printed in native byte order, then a hex port.
+fn tcp_endpoint(field: &str) -> Option<(IpAddr, u16)> {
+    let (addr_hex, port_hex) = field.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let words = (0..addr_hex.len() / 8)
+        .map(|i| addr_hex.get(i * 8..i * 8 + 8).and_then(|w| u32::from_str_radix(w, 16).ok()).map(u32::to_ne_bytes))
+        .collect::<Option<Vec<[u8; 4]>>>()?;
+    let addr = match words.as_slice() {
+        [w] if addr_hex.len() == 8 => IpAddr::from(*w),
+        [a, b, c, d] if addr_hex.len() == 32 => {
+            let mut bytes = [0u8; 16];
+            for (i, w) in [a, b, c, d].iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w[..]);
+            }
+            IpAddr::from(bytes)
+        }
+        _ => return None,
+    };
+    Some((canonical_ip(addr), port))
 }
 
 /// First line of a key file, trimmed; None when empty or when it holds characters a header
@@ -707,6 +704,9 @@ fn fetch_metrics(host: &str, endpoint: &str, bearer: Option<&str>) -> Result<Str
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .ok_or("invalid listener port")?;
+    // One deadline from connect to the last byte: a listener that trickles bytes, in its headers
+    // or its body, cannot hold the sampler.
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::new(
             host.parse().map_err(|_| "only numeric local listen addresses are supported")?,
@@ -716,11 +716,11 @@ fn fetch_metrics(host: &str, endpoint: &str, bearer: Option<&str>) -> Result<Str
     )
     .map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_millis(750))).ok();
+    // The key is decided on this very connection: only if the socket that accepted it is ours.
+    let bearer = bearer.filter(|_| peer_is_ours(&stream, unsafe { libc::geteuid() }));
     let auth = bearer.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
     write!(stream, "GET /metrics HTTP/1.1\r\nHost: {endpoint}\r\nAccept: text/plain\r\n{auth}Connection: close\r\n\r\n")
         .map_err(|e| e.to_string())?;
-    // A per-read timeout alone would let a listener that trickles bytes hold the sampler forever.
-    let deadline = Instant::now() + Duration::from_millis(1500);
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 16384];
     loop {
@@ -778,7 +778,9 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| "bad chunk size")?;
         let rest = &body[line_end + 2..];
         if size == 0 {
-            return Ok(decoded);
+            // Optional trailers, then the blank line that ends the body: without it, truncated.
+            let complete = rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+            return if complete { Ok(decoded) } else { Err("truncated chunked body".to_string()) };
         }
         let end = size.checked_add(2).filter(|&end| end <= rest.len()).ok_or("truncated chunk")?;
         if decoded.len().saturating_add(size) > MAX_METRICS_BYTES {
@@ -818,7 +820,7 @@ pub(crate) fn parse_metrics_by(text: &str, label: &str) -> HashMap<String, Metri
 /// Value of `label` in a Prometheus sample line's `{…}` set, with `\"`, `\\` and `\n` unescaped.
 pub(crate) fn label_value(line: &str, label: &str) -> Option<String> {
     let name_end = line.find(['{', ' ', '\t'])?;
-    let mut rest = line[name_end..].strip_prefix('{')?;
+    let mut rest = line[name_end..].trim_start().strip_prefix('{')?;
     loop {
         rest = rest.trim_start_matches([',', ' ']);
         if rest.is_empty() || rest.starts_with('}') {
@@ -854,7 +856,7 @@ pub(crate) fn label_value(line: &str, label: &str) -> Option<String> {
 /// A sample's value: the first field after its `{labels}` (which may hold spaces and braces inside
 /// quotes). An optional timestamp may follow the value and must not be read in its place.
 fn sample_value(rest: &str) -> Option<f64> {
-    let mut rest = rest;
+    let mut rest = rest.trim_start();
     if rest.starts_with('{') {
         let (mut quoted, mut escaped) = (false, false);
         let close = rest.char_indices().find_map(|(i, c)| {
@@ -974,7 +976,8 @@ fn apply_line(metrics: &mut Metrics, line: &str) {
     if generated || prompt || active || queued || runtime {
         metrics.family = metrics.family.or(family_of(name));
         if let Some(model) = label_value(line, "model_name").as_deref().and_then(tidy_model) {
-            if !metrics.models.contains(&model) {
+            // A display list: a few names at most, so a hostile page cannot make it quadratic.
+            if metrics.models.len() < 16 && !metrics.models.contains(&model) {
                 metrics.models.push(model);
             }
         }
@@ -1337,10 +1340,13 @@ mod tests {
         // it would make an idle engine look like it generates ~1000 tokens/sec.
         let m = parse_metrics(
             "vllm:generation_tokens_total{model_name=\"a} b\",engine=\"0\"} 100 1700000000000\n\
-             vllm:num_requests_running 2 1700000000000\n",
+             vllm:num_requests_running 2 1700000000000\n\
+             vllm:num_requests_waiting {model_name=\"m\"} 3\n",
         );
         assert_eq!(m.generated_total, Some(100.0));
         assert_eq!(m.active, Some(2.0));
+        assert_eq!(m.queued, Some(3.0), "whitespace may separate a name from its labels");
+        assert_eq!(m.models, ["a} b", "m"]);
     }
 
     #[test]
@@ -1350,37 +1356,47 @@ mod tests {
         assert!(decode_chunked(format!("{:x}\r\nab\r\n", usize::MAX).as_bytes()).is_err(), "no overflow");
         assert!(decode_chunked(b"zz\r\n").is_err());
         assert!(decode_chunked(b"5\r\nab").is_err());
+        assert!(decode_chunked(b"2\r\nab\r\n0\r\n").is_err(), "the blank line after the last chunk is required");
+        assert_eq!(decode_chunked(b"2\r\nab\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(), b"ab");
     }
 
     #[test]
-    fn a_key_goes_only_to_a_port_whose_every_candidate_listener_is_ours() {
+    fn a_key_goes_only_over_a_connection_accepted_by_a_socket_we_own() {
         // /proc/net/tcp{,6} rows; the kernel prints each address word as a native-endian u32.
-        let v4 = |ip: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(ip));
-        let v6 = |ip: std::net::Ipv6Addr| -> String {
-            ip.octets().chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect()
+        let v4 = |ip: [u8; 4], port: u16| format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip));
+        let v6 = |ip: std::net::Ipv6Addr, port: u16| -> String {
+            let words: String =
+                ip.octets().chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect();
+            format!("{words}:{port:04X}")
         };
-        let row = |addr: String, port: u16, state: &str, uid: u32| {
-            format!("   0: {addr}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {uid:>5} 0 1 1\n")
+        let row = |local: String, remote: String, uid: u32| {
+            format!("   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 {uid:>5} 0 1 1\n")
         };
         let table = |rows: Vec<String>| format!("  sl  local_address rem_address st ...\n{}", rows.concat());
         let (me, root) = (1000, 0);
-        let check = |tcp: Vec<String>, tcp6: Vec<String>, host: &str| {
-            listener_is_ours_in(&[table(tcp), table(tcp6)], host, 8060, me)
-        };
-        assert!(check(vec![row(v4([127, 0, 0, 1]), 8060, "0A", me)], vec![], "127.0.0.1"));
-        // someone else's wildcard on the port could take the connection
-        assert!(!check(vec![row(v4([127, 0, 0, 1]), 8060, "0A", me), row(v4([0, 0, 0, 0]), 8060, "0A", root)], vec![], "127.0.0.1"));
-        // the server bound another address; the one we would connect to is someone else's
-        let split = vec![row(v4([127, 0, 0, 1]), 8060, "0A", root), row(v4([10, 0, 0, 5]), 8060, "0A", me)];
-        assert!(!check(split.clone(), vec![], "127.0.0.1"));
-        assert!(check(split, vec![], "10.0.0.5"));
-        // our IPv6 wildcard and an IPv4-mapped listener both serve 127.0.0.1
-        assert!(check(vec![], vec![row(v6(std::net::Ipv6Addr::UNSPECIFIED), 8060, "0A", me)], "127.0.0.1"));
-        assert!(check(vec![], vec![row(v6("::ffff:127.0.0.1".parse().unwrap()), 8060, "0A", me)], "127.0.0.1"));
-        // nothing listening, only connections, other ports, or a host name: no key
-        assert!(!check(vec![row(v4([127, 0, 0, 1]), 8060, "01", root)], vec![], "127.0.0.1"));
-        assert!(!check(vec![row(v4([127, 0, 0, 1]), 9000, "0A", me)], vec![], "127.0.0.1"));
-        assert!(!check(vec![row(v4([127, 0, 0, 1]), 8060, "0A", me)], vec![], "localhost"));
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let server: SocketAddr = "127.0.0.1:8060".parse().unwrap();
+        let ours = |tcp: Vec<String>, tcp6: Vec<String>| peer_is_ours_in(&[table(tcp), table(tcp6)], client, server, me);
+        let lo = [127, 0, 0, 1];
+        // our own end of the connection (local = client) never decides it; the server's end does
+        assert!(ours(vec![row(v4(lo, 50000), v4(lo, 8060), me), row(v4(lo, 8060), v4(lo, 50000), me)], vec![]));
+        assert!(!ours(vec![row(v4(lo, 50000), v4(lo, 8060), me), row(v4(lo, 8060), v4(lo, 50000), root)], vec![]));
+        // no server end in our tables: off the box, or DNAT into a container's namespace
+        assert!(!ours(vec![row(v4(lo, 50000), v4(lo, 8060), me)], vec![]));
+        // another connection to the same port is not this one
+        assert!(!ours(vec![row(v4(lo, 8060), v4(lo, 50001), me)], vec![]));
+        // a dual-stack listener shows its end in tcp6 as IPv4-mapped
+        let mapped = |port| v6("::ffff:127.0.0.1".parse().unwrap(), port);
+        assert!(ours(vec![], vec![row(mapped(8060), mapped(50000), me)]));
+        // and the same check over IPv6
+        let (c6, s6): (SocketAddr, SocketAddr) = ("[::1]:50000".parse().unwrap(), "[::1]:8060".parse().unwrap());
+        let one = std::net::Ipv6Addr::LOCALHOST;
+        assert!(peer_is_ours_in(&[String::new(), table(vec![row(v6(one, 8060), v6(one, 50000), me)])], c6, s6, me));
+        // a live connection to a listener this test owns
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(peer_is_ours(&stream, unsafe { libc::geteuid() }));
+        assert!(!peer_is_ours(&stream, unsafe { libc::geteuid() }.wrapping_add(1)));
     }
 
     #[test]

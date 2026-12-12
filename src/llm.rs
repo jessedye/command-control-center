@@ -14,7 +14,7 @@
 
 use crate::collect::run_bounded;
 use crate::inference::{self, Baseline, Counter, Metrics};
-use crate::snapshot::{LlmRouter, LlmUpstream, UpstreamState};
+use crate::snapshot::{InferenceSession, LlmRouter, LlmUpstream, UpstreamState};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -74,8 +74,12 @@ pub fn station_address(destination: &str) -> String {
 
 pub struct LlmCollector {
     spec: LlmSpec,
+    /// Rates from engine counters (via /metrics) and from the router's own per-upstream counters
+    /// (via the telemetry) keep separate histories, each timed by its own response.
     baseline: Baseline,
-    prev_at: Option<Instant>,
+    prev_engine_at: Option<Instant>,
+    router_baseline: Baseline,
+    prev_router_at: Option<Instant>,
     /// Engine family each upstream's metrics have shown, so a scrape that misses them is a gap
     /// (rates held briefly) rather than a switch to the router's own request-end counters.
     engines: HashMap<String, &'static str>,
@@ -89,7 +93,9 @@ impl LlmCollector {
         Self {
             spec,
             baseline: Baseline::new(),
-            prev_at: None,
+            prev_engine_at: None,
+            router_baseline: Baseline::new(),
+            prev_router_at: None,
             engines: HashMap::new(),
             seen: HashMap::new(),
             started: Instant::now(),
@@ -115,28 +121,58 @@ impl LlmCollector {
             (telemetry, metrics, catalog.join().unwrap_or_else(|_| panicked()))
         });
         let telemetry = telemetry.map_err(|e| format!("telemetry: {e}"))?;
-        let now = if metrics.is_ok() { metrics_at } else { telemetry_at };
         let mut notes = Vec::new();
         let metrics = metrics.map_err(|e| notes.push(format!("metrics: {e}"))).ok();
         let catalog = catalog.map_err(|e| notes.push(format!("models: {e}"))).ok();
-        let (mut router, mut counters) =
+        let (mut router, counters) =
             build(&self.spec, &mut self.engines, &telemetry, metrics.as_deref(), catalog.as_deref())?;
         router.notes.extend(notes);
-        drop_cache_repeats(&mut self.seen, &mut counters, now.duration_since(self.started).as_secs_f64());
-        let dt = self.prev_at.map(|at| now.duration_since(at).as_secs_f64()).unwrap_or(0.0);
-        let sessions = self.baseline.rates(dt, &counters);
-        self.baseline.commit(dt, &counters);
-        self.prev_at = Some(now);
-        for (upstream, mut session) in router.upstreams.iter_mut().zip(sessions) {
+        // Each counter source on its own clock and history: a slow response on one must not
+        // stretch the other's interval, and a counter that changes source starts afresh. Only the
+        // engine counters come from the router's periodically refreshed copy (CACHE_REPEAT_SECS).
+        let mut sessions: Vec<Option<InferenceSession>> = vec![None; counters.len()];
+        for from_engine in [true, false] {
+            let (baseline, prev_at, at) = if from_engine {
+                (&mut self.baseline, &mut self.prev_engine_at, metrics_at)
+            } else {
+                (&mut self.router_baseline, &mut self.prev_router_at, telemetry_at)
+            };
+            let index: Vec<usize> = (0..counters.len()).filter(|&i| engine_sourced(&counters[i]) == from_engine).collect();
+            let mut group: Vec<Counter> = index.iter().map(|&i| counters[i].clone()).collect();
+            if from_engine {
+                drop_cache_repeats(&mut self.seen, &mut group, at.saturating_duration_since(self.started).as_secs_f64());
+            }
+            let dt = prev_at.map(|prev| at.saturating_duration_since(prev).as_secs_f64()).unwrap_or(0.0);
+            for (&i, session) in index.iter().zip(baseline.rates(dt, &group)) {
+                sessions[i] = Some(session);
+            }
+            baseline.commit(dt, &group);
+            *prev_at = Some(at);
+        }
+        for (upstream, session) in router.upstreams.iter_mut().zip(sessions) {
+            let mut session = session.unwrap_or_default();
+            // The rows show the upstream's address; the full URL is only its history key.
+            session.endpoint = upstream.session.endpoint.clone();
             // MIN/MAX need a fresh reading every sample to judge a busy 5 s window; through the
             // router's cached copy they would catch refresh steps and stale ramp-up gauges. The
             // station tabs read each engine directly and keep theirs.
             session.output_min_tps = None;
             session.output_max_tps = None;
+            if upstream.state == UpstreamState::Down {
+                // Not serving: no live rate, neither held across a gap nor the router's cached one.
+                session.prompt_tps = None;
+                session.output_tps = None;
+            }
             upstream.session = session;
         }
         Ok(router)
     }
+}
+
+/// Whether a counter came from engine metrics (or is a gap in them) rather than from the router's
+/// own per-upstream counters, which carry no engine name.
+fn engine_sourced(counter: &Counter) -> bool {
+    counter.harness != "—"
 }
 
 /// Turn a repeated copy of an upstream's counters into a missed scrape (see CACHE_REPEAT_SECS).
@@ -201,6 +237,10 @@ fn fetch_via(curl: &str, url: &str, key: Option<&str>, accept: &str) -> Result<S
     let stdin = key.map(|key| format!("Authorization: Bearer {key}\n"));
     if stdin.is_some() {
         args.extend(["--header".to_string(), "@-".to_string()]);
+        // Over plain HTTP a forward proxy would read the header; through HTTPS it only tunnels.
+        if url.starts_with("http://") {
+            args.extend(["--noproxy".to_string(), "*".to_string()]);
+        }
     }
     args.push(url.to_string());
     let (status, out, err) = run_bounded(
@@ -230,14 +270,24 @@ fn fetch_via(curl: &str, url: &str, key: Option<&str>, accept: &str) -> Result<S
     Ok(body.to_string())
 }
 
-/// A URL from the router, shortened for a note.
-fn trunc(url: &str) -> String {
-    url.chars().filter(|c| !c.is_control()).take(60).collect()
+/// A URL from the router for a note: no userinfo, query or fragment, shortened.
+fn safe_url(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").map(|(s, r)| (Some(s), r)).unwrap_or((None, url));
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, String::new()));
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let shown = match scheme {
+        Some(scheme) => format!("{scheme}://{authority}{path}"),
+        None => format!("{authority}{path}"),
+    };
+    shown.chars().filter(|c| !c.is_control()).take(60).collect()
 }
 
+/// host:port of a URL, without any userinfo: the router's `spark_upstream` label, and what a row shows.
 fn host_port(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    rest.split('/').next().unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit('@').next().unwrap_or(authority)
 }
 
 fn host_of(authority: &str) -> String {
@@ -282,8 +332,7 @@ fn build(
         parsed
     });
     // spark-shim labels engine metrics by host:port, so upstreams sharing one (paths behind a
-    // reverse proxy) cannot be told apart there: they keep the router's own counters, each under
-    // its full URL so their rate histories stay separate.
+    // reverse proxy) cannot be told apart there: they keep the router's own counters.
     let mut per_authority: HashMap<&str, usize> = HashMap::new();
     for url in upstreams.keys() {
         *per_authority.entry(host_port(url)).or_default() += 1;
@@ -300,11 +349,11 @@ fn build(
     for (url, item) in upstreams {
         // A malformed entry is reported, never shown as a healthy-looking row.
         if !item.is_object() {
-            notes.push(format!("upstream {}: not an object", trunc(url)));
+            notes.push(format!("upstream {}: not an object", safe_url(url)));
             continue;
         }
         let Some(healthy) = item.get("healthy").and_then(Value::as_bool) else {
-            notes.push(format!("upstream {}: no health flag", trunc(url)));
+            notes.push(format!("upstream {}: no health flag", safe_url(url)));
             continue;
         };
         let endpoint = host_port(url).to_string();
@@ -348,8 +397,8 @@ fn build(
         } else {
             Some(models.join(", "))
         };
-        let history_key = if shared { url.clone() } else { endpoint.clone() };
-        let mut counter = Counter { endpoint: history_key, model: model.clone(), ..Counter::default() };
+        // The full URL keys the rate history, stable whether or not a sibling shares the address.
+        let mut counter = Counter { endpoint: url.clone(), model: model.clone(), ..Counter::default() };
         match (engine, known_engine) {
             (Some(m), _) => {
                 counter.harness = m.family.unwrap_or("—").to_string();
@@ -610,6 +659,11 @@ mod tests {
         assert!(notes.contains("192.0.2.9:8060: not an object"), "{notes}");
         assert!(notes.contains("192.0.2.9:8070: no health flag"), "{notes}");
         assert!(notes.contains("metrics: not Prometheus text") && notes.contains("models: not a JSON object"), "{notes}");
+        let secret = r#"{"upstreams": {"http://user:pw@192.0.2.9:8060/x?k=v": null, "http://127.0.0.1:8070": {"healthy": true}}}"#;
+        let (router, _) = build(&spec(), &mut engines, secret, None, None).unwrap();
+        let notes = router.notes.join("\n");
+        assert!(notes.contains("http://192.0.2.9:8060/x: not an object") && !notes.contains("pw") && !notes.contains("k=v"), "{notes}");
+        assert_eq!(host_port("http://user:pw@192.0.2.9:8060/x"), "192.0.2.9:8060");
         let only_bad = r#"{"upstreams": {"http://192.0.2.9:8060": null}}"#;
         assert!(build(&spec(), &mut engines, only_bad, None, None).unwrap_err().contains("no usable upstreams"));
         let many: Vec<String> = (0..300).map(|i| format!("\"http://192.0.2.1:{}\": {{\"healthy\": true}}", 1000 + i)).collect();
@@ -674,5 +728,10 @@ mod tests {
         assert!(args.contains("@-") && args.contains("--max-redirs"), "{args}");
         assert_eq!(args.lines().next(), Some("--disable"), "~/.curlrc is ignored only when --disable comes first");
         assert_eq!(stdin, "Authorization: Bearer s3cret-key\n");
+        assert!(!args.contains("--noproxy"), "through HTTPS a proxy only tunnels: {args}");
+        // over plain HTTP a keyed request bypasses any proxy, which would read the header
+        fetch_via(&curl, "http://llm.example/v1/spark/telemetry", Some("s3cret-key"), "application/json").unwrap();
+        let args = std::fs::read_to_string(dir.path().join("log.args")).unwrap();
+        assert!(args.contains("--noproxy\n*\n") && !args.contains("s3cret-key"), "{args}");
     }
 }

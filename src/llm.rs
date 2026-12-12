@@ -80,8 +80,9 @@ pub struct LlmCollector {
     prev_engine_at: Option<Instant>,
     router_baseline: Baseline,
     prev_router_at: Option<Instant>,
-    /// Engine family each upstream's metrics have shown, so a scrape that misses them is a gap
-    /// (rates held briefly) rather than a switch to the router's own request-end counters.
+    /// Engine family each upstream's metrics have shown (by full URL, so a new route on the same
+    /// address starts fresh), so a scrape that misses them is a gap (rates held briefly) rather
+    /// than a switch to the router's own request-end counters.
     engines: HashMap<String, &'static str>,
     /// Per upstream: the last counter values seen and when they last changed (seconds).
     seen: HashMap<String, ([Option<u64>; 5], f64)>,
@@ -379,9 +380,9 @@ fn build(
         let requests = item.get("requests").and_then(number).unwrap_or(0.0);
         let engine = by_upstream.get(&endpoint).filter(|m| m.family.is_some() && !shared);
         if let Some(family) = engine.and_then(|m| m.family) {
-            engines.insert(endpoint.clone(), family);
+            engines.insert(url.clone(), family);
         }
-        let known_engine = if shared { None } else { engines.get(&endpoint).copied() };
+        let known_engine = if shared { None } else { engines.get(url).copied() };
         let state = if healthy {
             UpstreamState::Serving
         } else {
@@ -459,8 +460,8 @@ fn build(
     if per_authority.values().any(|&n| n > 1) {
         notes.push("some upstreams share a host:port; they show the router's own counters".to_string());
     }
-    let live: HashSet<&str> = rows.iter().map(|(u, _)| host_port(&u.url)).collect();
-    engines.retain(|endpoint, _| live.contains(endpoint.as_str()));
+    let live: HashSet<&str> = rows.iter().map(|(u, _)| u.url.as_str()).collect();
+    engines.retain(|url, _| live.contains(url.as_str()));
 
     let mut routing: Vec<(String, u64)> = tel
         .get("routing")
@@ -684,6 +685,17 @@ mod tests {
         let generated: Vec<Option<f64>> = counters.iter().map(|c| c.generated_total).collect();
         assert_eq!(generated, [Some(10.0), Some(20.0)], "not the ambiguous engine counter twice");
         assert!(router.notes.iter().any(|n| n.contains("share a host:port")));
+    }
+
+    #[test]
+    fn a_new_route_on_the_same_address_does_not_inherit_the_old_engine() {
+        let mut engines = HashMap::new();
+        let old = r#"{"upstreams": {"http://192.0.2.5:8000/old": {"healthy": true, "requests": 1}}}"#;
+        let engine = "vllm:generation_tokens_total{spark_upstream=\"192.0.2.5:8000\"} 999\n";
+        build(&spec(), &mut engines, old, Some(engine), None).unwrap();
+        let new = r#"{"upstreams": {"http://192.0.2.5:8000/new": {"healthy": true, "requests": 1, "completion_tokens": 50}}}"#;
+        let (_, counters) = build(&spec(), &mut engines, new, None, None).unwrap();
+        assert_eq!((counters[0].harness.as_str(), counters[0].generated_total), ("—", Some(50.0)), "not a gap in /old's engine");
     }
 
     #[test]

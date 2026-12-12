@@ -646,22 +646,33 @@ pub(crate) fn read_key_file(path: &str, owner: Option<u32>) -> Option<String> {
 /// one, our address as its remote one) carries the owner of the listener that accepted it. Checked
 /// on the open connection, just before a key is written: off the box, in another network namespace
 /// (a container's published port) or on a port someone else owns, the key is not sent.
-fn peer_is_ours(stream: &TcpStream, uid: u32) -> bool {
+fn peer_is_ours(stream: &TcpStream, uid: u32, deadline: Instant) -> bool {
     let (Ok(client), Ok(server)) = (stream.local_addr(), stream.peer_addr()) else { return false };
-    let tables = ["/proc/net/tcp", "/proc/net/tcp6"].map(|p| std::fs::read_to_string(p).unwrap_or_default());
-    peer_is_ours_in(&tables, client, server, uid)
+    // Until the server accepts, its end has no socket inode, and some kernels (5.15, 6.1) report
+    // such an end as root's. Wait briefly for the accept, then trust only an accepted end.
+    let until = deadline.min(Instant::now() + Duration::from_millis(500));
+    loop {
+        let tables = ["/proc/net/tcp", "/proc/net/tcp6"].map(|p| std::fs::read_to_string(p).unwrap_or_default());
+        match peer_owner_in(&tables, client, server) {
+            Some(owner) => return owner == uid,
+            None if Instant::now() >= until => return false,
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
-fn peer_is_ours_in(tables: &[String], client: SocketAddr, server: SocketAddr, uid: u32) -> bool {
+/// Owner of the server's end of this connection, once accepted (a nonzero socket inode); None
+/// while it is unaccepted or absent from our tables.
+fn peer_owner_in(tables: &[String], client: SocketAddr, server: SocketAddr) -> Option<u32> {
     let server_end = Some((canonical_ip(server.ip()), server.port()));
     let client_end = Some((canonical_ip(client.ip()), client.port()));
     for row in tables.iter().flat_map(|t| t.lines().skip(1)) {
         let f: Vec<&str> = row.split_whitespace().collect();
-        if f.len() >= 8 && tcp_endpoint(f[1]) == server_end && tcp_endpoint(f[2]) == client_end {
-            return f[7].parse::<u32>().ok() == Some(uid);
+        if f.len() >= 10 && tcp_endpoint(f[1]) == server_end && tcp_endpoint(f[2]) == client_end {
+            return if f[9] == "0" { None } else { f[7].parse::<u32>().ok() };
         }
     }
-    false
+    None
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -717,7 +728,7 @@ fn fetch_metrics(host: &str, endpoint: &str, bearer: Option<&str>) -> Result<Str
     .map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_millis(750))).ok();
     // The key is decided on this very connection: only if the socket that accepted it is ours.
-    let bearer = bearer.filter(|_| peer_is_ours(&stream, unsafe { libc::geteuid() }));
+    let bearer = bearer.filter(|_| peer_is_ours(&stream, unsafe { libc::geteuid() }, deadline));
     let auth = bearer.map(|key| format!("Authorization: Bearer {key}\r\n")).unwrap_or_default();
     write!(stream, "GET /metrics HTTP/1.1\r\nHost: {endpoint}\r\nAccept: text/plain\r\n{auth}Connection: close\r\n\r\n")
         .map_err(|e| e.to_string())?;
@@ -1369,14 +1380,15 @@ mod tests {
                 ip.octets().chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect();
             format!("{words}:{port:04X}")
         };
-        let row = |local: String, remote: String, uid: u32| {
-            format!("   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 {uid:>5} 0 1 1\n")
+        let row_ino = |local: String, remote: String, uid: u32, inode: u32| {
+            format!("   0: {local} {remote} 01 00000000:00000000 00:00000000 00000000 {uid:>5} 0 {inode} 1\n")
         };
+        let row = |local: String, remote: String, uid: u32| row_ino(local, remote, uid, 4242);
         let table = |rows: Vec<String>| format!("  sl  local_address rem_address st ...\n{}", rows.concat());
         let (me, root) = (1000, 0);
         let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         let server: SocketAddr = "127.0.0.1:8060".parse().unwrap();
-        let ours = |tcp: Vec<String>, tcp6: Vec<String>| peer_is_ours_in(&[table(tcp), table(tcp6)], client, server, me);
+        let ours = |tcp: Vec<String>, tcp6: Vec<String>| peer_owner_in(&[table(tcp), table(tcp6)], client, server) == Some(me);
         let lo = [127, 0, 0, 1];
         // our own end of the connection (local = client) never decides it; the server's end does
         assert!(ours(vec![row(v4(lo, 50000), v4(lo, 8060), me), row(v4(lo, 8060), v4(lo, 50000), me)], vec![]));
@@ -1385,18 +1397,24 @@ mod tests {
         assert!(!ours(vec![row(v4(lo, 50000), v4(lo, 8060), me)], vec![]));
         // another connection to the same port is not this one
         assert!(!ours(vec![row(v4(lo, 8060), v4(lo, 50001), me)], vec![]));
+        // not accepted yet: no inode, and 5.15/6.1 kernels report such an end as root's
+        let pending = vec![row_ino(v4(lo, 8060), v4(lo, 50000), root, 0)];
+        assert_eq!(peer_owner_in(&[table(pending), String::new()], client, server), None);
         // a dual-stack listener shows its end in tcp6 as IPv4-mapped
         let mapped = |port| v6("::ffff:127.0.0.1".parse().unwrap(), port);
         assert!(ours(vec![], vec![row(mapped(8060), mapped(50000), me)]));
         // and the same check over IPv6
         let (c6, s6): (SocketAddr, SocketAddr) = ("[::1]:50000".parse().unwrap(), "[::1]:8060".parse().unwrap());
         let one = std::net::Ipv6Addr::LOCALHOST;
-        assert!(peer_is_ours_in(&[String::new(), table(vec![row(v6(one, 8060), v6(one, 50000), me)])], c6, s6, me));
-        // a live connection to a listener this test owns
+        assert_eq!(peer_owner_in(&[String::new(), table(vec![row(v6(one, 8060), v6(one, 50000), me)])], c6, s6), Some(me));
+        // a live connection to a listener this test owns, accepted as a server would
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(peer_is_ours(&stream, unsafe { libc::geteuid() }));
-        assert!(!peer_is_ours(&stream, unsafe { libc::geteuid() }.wrapping_add(1)));
+        let accepted = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(peer_is_ours(&stream, unsafe { libc::geteuid() }, deadline));
+        assert!(!peer_is_ours(&stream, unsafe { libc::geteuid() }.wrapping_add(1), deadline));
+        drop(accepted.join());
     }
 
     #[test]

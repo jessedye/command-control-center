@@ -343,6 +343,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 
 MAX = 4 * 1024 * 1024
 GENERATED = {
@@ -467,16 +468,9 @@ def canonical(address):
         packed = packed[12:]
     return packed, port
 
-def peer_is_ours(sock):
-    # Decided on the open connection, just before any key is written: both ends of a local
-    # connection appear in the kernel's tables, and the server's end (our peer address as its
-    # local one, our address as its remote one) carries the owner of the listener that accepted
-    # it. Off-box, another network namespace or a port someone else owns: no key.
-    try:
-        server_end, client_end = canonical(sock.getpeername()), canonical(sock.getsockname())
-    except (OSError, ValueError):
-        return False
-    uid = os.geteuid()
+def peer_owner(server_end, client_end):
+    # Owner of the server's end of this connection once accepted (a nonzero socket inode); None
+    # while it is unaccepted or absent from our tables.
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             rows = open(path).read().splitlines()[1:]
@@ -484,14 +478,34 @@ def peer_is_ours(sock):
             continue
         for row in rows:
             f = row.split()
-            if len(f) < 8:
+            if len(f) < 10:
                 continue
             try:
                 if tcp_endpoint(f[1]) == server_end and tcp_endpoint(f[2]) == client_end:
-                    return int(f[7]) == uid
+                    return None if f[9] == "0" else int(f[7])
             except (ValueError, struct.error):
                 continue
-    return False
+    return None
+
+def peer_is_ours(sock, until):
+    # Decided on the open connection, just before any key is written: both ends of a local
+    # connection appear in the kernel's tables, and the server's end (our peer address as its
+    # local one, our address as its remote one) carries the owner of the listener that accepted
+    # it. Off-box, another network namespace or a port someone else owns: no key. Until the server
+    # accepts, its end has no inode and some kernels (5.15, 6.1) report it as root's: wait briefly
+    # for the accept, and trust only an accepted end.
+    try:
+        server_end, client_end = canonical(sock.getpeername()), canonical(sock.getsockname())
+    except (OSError, ValueError):
+        return False
+    uid = os.geteuid()
+    while True:
+        owner = peer_owner(server_end, client_end)
+        if owner is not None:
+            return owner == uid
+        if time.time() >= until:
+            return False
+        time.sleep(0.01)
 
 def owned_api_key(pid, path):
     # The key a server was started with (--api-key-file), read the way Basalt reads it: first line,
@@ -690,10 +704,13 @@ def scrape(server):
     try:
         conn.connect()
         sock = conn.sock
+        expired = threading.Event()
 
         def expire():
             # One deadline for the whole exchange, headers and chunk framing included: shutting
-            # the socket wakes any read still blocked on a listener that trickles bytes.
+            # the socket wakes any read still blocked on a listener that trickles bytes. The flag
+            # makes whatever was read by then a failed scrape, never a partial one.
+            expired.set()
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -703,7 +720,7 @@ def scrape(server):
         watchdog.daemon = True
         watchdog.start()
         headers = {"Accept": "text/plain"}
-        if key and peer_is_ours(sock):
+        if key and peer_is_ours(sock, time.time() + 0.5):
             headers["Authorization"] = "Bearer " + key
         conn.request("GET", "/metrics", headers=headers)
         response = conn.getresponse()
@@ -712,6 +729,9 @@ def scrape(server):
         body = response.read(MAX + 1)
         if len(body) > MAX:
             raise ValueError("metrics too large")
+        length = response.getheader("Content-Length")
+        if expired.is_set() or (length is not None and length.strip().isdigit() and len(body) != int(length)):
+            raise ValueError("incomplete metrics response")
         for line in body.decode("utf-8", "replace").splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -754,7 +774,9 @@ def scrape(server):
         pass
     finally:
         if watchdog:
+            # Joined before the close, so a firing watchdog can never shut a recycled descriptor.
             watchdog.cancel()
+            watchdog.join()
         conn.close()
     if models:
         model = ", ".join(models)

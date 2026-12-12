@@ -324,7 +324,9 @@ if your policy demands.)
   another local user could start a look-alike naming one of your files, or take the port, and
   receive its first line. The accepting socket is checked on the open connection, just before
   the header is written: both ends of a local connection appear in the kernel's tables
-  (`/proc/net/tcp{,6}`), and the server's end carries its listener's owner. A connection that
+  (`/proc/net/tcp{,6}`), and the server's end carries its listener's owner. ccc waits up to
+  half a second for the server to accept and trusts only an accepted end: before the accept,
+  some kernels (5.15, 6.1) report the server's end as root's. A connection that
   leaves the box or enters a container's network namespace, and a published port owned by a
   proxy, get no key. The key file is read without blocking and only if it is a regular file; a
   relative path is resolved from the server's own working directory. Redirects are refused,
